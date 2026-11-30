@@ -3,6 +3,41 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Version is derived from the release tag (VERSION_NAME/VERSION_CODE set by CI).
+// The tag and the stamp must agree; otherwise the release fails loudly.
+val envVersionName: String? = System.getenv("VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() }
+val envVersionCode: Int? = System.getenv("VERSION_CODE")?.trim()?.takeIf { it.isNotEmpty() }?.toIntOrNull()
+val gitRefName: String? = System.getenv("GITHUB_REF_NAME")
+
+if (envVersionName != null) {
+    val parts = envVersionName.split(".")
+    if (parts.size != 3 || parts.any { it.toIntOrNull() == null }) {
+        throw GradleException("VERSION_NAME '$envVersionName' is not <major>.<minor>.<patch>")
+    }
+    val expectedCode = parts[0].toInt() * 10000 + parts[1].toInt() * 100 + parts[2].toInt()
+    if (envVersionCode != null && envVersionCode != expectedCode) {
+        throw GradleException("VERSION_CODE $envVersionCode does not match VERSION_NAME $envVersionName (expected $expectedCode)")
+    }
+    if (gitRefName != null && gitRefName != "v$envVersionName") {
+        throw GradleException("Tag '$gitRefName' disagrees with VERSION_NAME '$envVersionName'")
+    }
+}
+
+// Signing hook: only when all four signing values are present. Partial secrets
+// fail loudly; absent secrets produce an unsigned artifact (never a fake signature).
+val keystorePath = System.getenv("KEYSTORE_PATH")?.trim().orEmpty()
+val keyAlias = System.getenv("KEY_ALIAS")?.trim().orEmpty()
+val storePassword = System.getenv("STORE_PASSWORD").orEmpty()
+val keyPassword = System.getenv("KEY_PASSWORD").orEmpty()
+val signingValues = listOf(keystorePath, keyAlias, storePassword, keyPassword)
+val presentSigningValues = signingValues.count { it.isNotEmpty() }
+if (presentSigningValues != 0 && presentSigningValues != signingValues.size) {
+    throw GradleException(
+        "Incomplete release signing configuration: provide KEYSTORE_PATH, KEY_ALIAS, STORE_PASSWORD and KEY_PASSWORD, or none."
+    )
+}
+val canSignRelease = presentSigningValues == signingValues.size
+
 android {
     namespace = "dev.animeshvarma.atropos"
     compileSdk = 36
@@ -17,17 +52,31 @@ android {
         // Dev Schema: Tens place >= 5 designates alpha/dev builds.
         // Note: Dev builds use the last production base to ensure incremental ordering.
         // Example: 451 = 400 (prior minor base for v0.4.x) + 50 (dev offset) + 1 (build).
-        versionCode = 3
-        versionName = "0.0.3"
+        // Defaults for local debug builds; CI overrides both from the release tag.
+        versionCode = envVersionCode ?: 3
+        versionName = envVersionName ?: "0.0.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
+    }
+
+    signingConfigs {
+        if (canSignRelease) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = storePassword
+                keyAlias = keyAlias
+                keyPassword = keyPassword
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // Null when no signing secrets are configured -> Gradle emits app-release-unsigned.apk.
+            signingConfig = signingConfigs.findByName("release")
         }
     }
     compileOptions {
