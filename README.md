@@ -3,9 +3,9 @@
 
 > **Status: planned v1.0.0, unreleased.**
 >
-> `dev` carries four merged features: capability-gated camera controls, permission onboarding, the
-> CI/release workflows, and Save All merging. There is no `v1.0.0` tag and no signed release APK yet.
-> Read [Known Issues](#known-issues) before relying on it.
+> `dev` carries the feature set below: capability-gated camera controls, permission onboarding,
+> CI and release workflows, Save All merging, and export-time audio/video alignment. There is no
+> `v1.0.0` tag and no signed release APK yet. Read [Known Issues](#known-issues) before relying on it.
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-green.svg?style=flat-square)](https://github.com/Animesh-Varma/Atropos/blob/master/LICENSE)
 
@@ -36,15 +36,22 @@ press record in time.
 - **Permission onboarding.** First run explains camera (required) and microphone (optional), a denial
   state says what is blocked and links to system settings, and returning to the app re-checks
   permissions without a relaunch. Denying the microphone records silent video and the UI says so.
-- **Save All merges the buffer.** The action stitches every buffered chunk into one file through the
-  same Media3 Transformer pipeline as the editor, records chunk start offsets at capture time to
-  subtract real overlap, validates the output duration, and keeps the sources on failure. On the
-  Pixel 9, three chunks produced one 502.4s h264+AAC file with 15,059 frames in 48s; the merged start
-  offset matches the source start offset, so the merge is faithful.
-- **CI and release workflows.** GitHub Actions builds and tests on `dev`, and a `v*` tag produces a
-  release with an APK, `SHA256SUMS`, and notes from a template. Versions come from the tag, not from
-  hand-edited fields. Signing is used only when the signing secrets exist; otherwise the artifact is
-  unsigned and the notes say so. These workflows have not run on GitHub Actions yet.
+- **Save All merges the buffer.** The action probes each chunk's first video and audio sample,
+  clips the item at the later track's start so the exported file opens with both tracks together
+  (export-time `ClippingConfiguration`, no remux, no temp file, no second capture pass), subtracts
+  real overlap from capture-time chunk offsets, validates the output duration, and keeps the
+  sources on failure. On the Pixel 9, three chunks produced one 502.4s h264+AAC file with
+  15,059 frames.
+- **Audio/video start alignment fixed at export.** CameraX anchors both tracks to the earliest
+  sample, so audio led video by about 190-225ms and source chunks reported video starts at 0.2259s
+  and 0.1876s. Exports now clip at the later track's start, so a merged file, a single-chunk export,
+  and an editor clip all open with both tracks within one AAC frame (≤21ms measured). The capture
+  path no longer remuxes anything.
+- **CI and release workflows.** GitHub Actions builds and runs unit tests on `dev`, and a second job
+  runs the instrumentation suite on an API 33 emulator. A `v*` tag produces a release with an APK,
+  `SHA256SUMS`, and notes from a template. Versions come from the tag, not from hand-edited fields.
+  Signing is used only when the signing secrets exist; otherwise the artifact is unsigned and the
+  notes say so. The CI jobs run green; the release workflow has not been executed.
 
 ---
 
@@ -54,6 +61,10 @@ Atropos records in sequential 3-minute chunks. It keeps a 9-minute internal buff
 exposes a 6-minute editing window, so deleting the oldest chunk never punches a hole in the timeline.
 The pill at the top of the screen shows session time against available buffer, for example
 `07:27 | 06:00`.
+
+Chunk rotation is cheap: with alignment done at export, the gap between consecutive chunk files is
+0.85-1.2s measured on a Realme 7 (it was ~7.8s when each chunk was remuxed at finalize). The
+remainder is CameraX stop/finalize/start, not app code.
 
 Stopping or taking a snapshot can open the editor, which maps the buffer onto an ExoPlayer timeline
 for trimming.
@@ -97,8 +108,8 @@ Unit tests:
 ```
 
 Instrumentation tests run on a connected device or emulator. On `dev` these include the merge,
-real-recorder, and retention suites for Save All, plus the example instrumentation tests. The Editor
-alignment test lives on the parked `fix/av-start-offset` branch.
+real-recorder, and retention suites for Save All, the chunk-alignment suite (capture gap, merged,
+single-chunk, and editor starts), and the camera-settings Compose test.
 
 ```bash
 ./gradlew connectedDebugAndroidTest
@@ -120,7 +131,9 @@ bash scripts/release-version-test.sh
 
 ## Releases and distribution
 
-There is **no signed release yet**, and no `v1.0.0` tag exists. Version fields on `dev` fall back to
+There is **no signed release yet**, and no `v1.0.0` tag exists. The CI jobs (build, unit tests,
+emulator instrumentation) run green on GitHub Actions; the release tag workflow has not been
+executed. Version fields on `dev` fall back to
 `0.0.3` / `3` for local builds; the release workflow derives them from a tag. Signing needs four
 repository secrets (`KEYSTORE_BASE64`, `KEY_ALIAS`, `STORE_PASSWORD`, `KEY_PASSWORD`). Without them the
 workflow builds `app-release-unsigned.apk`, attaches it, and states in the notes that it is unsigned.
@@ -129,7 +142,7 @@ No keystore or password is stored in this repository, and no signature is faked.
 A `v<major>.<minor>.<patch>` tag drives the release. `versionName` is the tag without `v`;
 `versionCode` is `major * 10000 + minor * 100 + patch`, so `v1.2.3` becomes `1.2.3` / `10203`. Releases
 are marked **pre-release** until Atropos is actually distributed somewhere. There is no Play Store,
-F-Droid, or IzzyOnDroid listing. The workflows have never been executed on a GitHub runner.
+F-Droid, or IzzyOnDroid listing.
 
 ---
 
@@ -144,22 +157,20 @@ F-Droid, or IzzyOnDroid listing. The workflows have never been executed on a Git
   it; the camera may deliver a different rate inside that range. The UI does not claim an exact rate.
 - **10-bit HDR is capped at 30fps on the Pixel 9.** With HDR on, 60fps is disabled and 30fps is
   selected; preview renders. Other devices may have different HDR limits.
-- **Audio leads video by about 225ms in every recording.** Source chunks measured video starts at
-  0.2259s and 0.1876s with audio at 0.0000s. The cause is capture-side; the merge is faithful and
-  reproduces the same start offset. `fix/av-start-offset` attempted a fix and is parked after four
-  gates, red at 96.9ms on a full-chunk span. This is a known sync defect in v1.0.0.
-- **A partial final chunk can end about 56ms short on audio in merged output.** Measured on the merge
-  path; the parked `fix/av-start-offset` branch is the pending work for it.
-- **Save All verification is narrow.** The shipped Pixel 9 run is one full-buffer merge: 3 chunks,
-  502.4s, h264+AAC, 15,059 frames, 48s export, with source and merged start offsets equal. It is one
-  run, not a matrix.
+- **Save All re-encodes when any clip is trimmed.** Clipped items fail the transmux attempt with a
+  muxer error and fall back to a re-encode, so a full-buffer Save All re-encodes the whole file. The
+  cost at 4K is unmeasured.
+- **Save All verification is narrow.** The merge path is instrumentation-tested on an API 33
+  emulator; the last full-buffer Pixel 9 run (3 chunks, 502.4s, h264+AAC, 15,059 frames) predates
+  export-time clipping. It is not a device matrix.
 - **OIS is not universal.** Optical stabilization is disabled and explained on lenses that do not
   advertise it. Several test profiles report no OIS at all.
 - **Permission onboarding is device-verified on one phone.** Pixel 9: deny camera, open settings,
   grant, return, and the preview recovers without a relaunch. There is no lifecycle or instrumented
   test for resume-recheck.
-- **Release workflows have not run on a runner.** The YAML and scripts are on `dev`; the hosted
-  workflow, artifact upload, and release publication are unexercised until a tag exists.
+- **No release has ever been cut.** The build, unit, and emulator-instrumentation jobs run green in
+  GitHub Actions; the tag-driven release job, artifact upload, and release publication are
+  unexercised until a tag exists.
 - **No v1.0.0 tag, no keystore, no signed release.** The release path is unsigned until signing secrets are set.
 - **Barebones UI.** The interface is still minimal and has no app icon or finished visual polish.
 - **Hardcoded buffer.** The 6-minute editing window and 9-minute internal buffer are fixed; there is no
@@ -170,7 +181,6 @@ F-Droid, or IzzyOnDroid listing. The workflows have never been executed on a Git
 
 ## Roadmap
 
-- Capture-side audio/video start offset (parked branch `fix/av-start-offset`).
 - Physical-device verification matrix beyond the Pixel 9 and Realme 7.
 - Signed releases once a keystore is available; then a stable, non-pre-release build.
 - Configurable buffer limits and chunk sizes.
