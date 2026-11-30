@@ -1,6 +1,8 @@
 package dev.animeshvarma.atropos.camera
 
 import android.annotation.SuppressLint
+import android.Manifest
+import android.content.pm.PackageManager
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
@@ -131,9 +133,18 @@ class VideoBufferManager(private val context: Context) {
                     currentStart = startDeferred
                     currentFinalize = finalizeDeferred
 
-                    // prepareRecording + withAudioEnabled can throw; never escape launch.
+                    // prepareRecording can throw; never escape launch. Audio is optional:
+                    // record silently when RECORD_AUDIO is denied.
                     val pendingRecording = try {
-                        recorder.prepareRecording(context, outputOptions).withAudioEnabled()
+                        val prepared = recorder.prepareRecording(context, outputOptions)
+                        if (
+                            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                            PackageManager.PERMISSION_GRANTED
+                        ) {
+                            prepared.withAudioEnabled()
+                        } else {
+                            prepared
+                        }
                     } catch (e: Exception) {
                         Log.e(TAG, "Failed to prepare recording", e)
                         if (chunkFile.exists()) chunkFile.delete()

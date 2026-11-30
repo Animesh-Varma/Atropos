@@ -86,7 +86,7 @@ private fun ScrollableSettingsDialog(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun AtroposAppOrchestrator(viewModel: AtroposViewModel) {
+fun AtroposAppOrchestrator(viewModel: AtroposViewModel, isAudioAvailable: Boolean = true) {
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     val bufferManager = remember { VideoBufferManager(context) }
@@ -243,11 +243,19 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel) {
                                         IconButton(onClick = { isTorchOn = !isTorchOn }) {
                                             Icon(if (isTorchOn) Icons.Default.FlashlightOn else Icons.Default.FlashlightOff, "Flash")
                                         }
-                                        IconButton(onClick = {
-                                            isMicMuted = !isMicMuted
-                                            bufferManager.setMicMuted(isMicMuted)
-                                        }) {
-                                            Icon(if (isMicMuted) Icons.Default.MicOff else Icons.Default.Mic, "Microphone")
+                                        // D2: the control stays visible; when the mic is denied it is
+                                        // disabled and explained rather than hidden.
+                                        IconButton(
+                                            onClick = {
+                                                isMicMuted = !isMicMuted
+                                                bufferManager.setMicMuted(isMicMuted)
+                                            },
+                                            enabled = isAudioAvailable
+                                        ) {
+                                            Icon(
+                                                if (isMicMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                                                if (isAudioAvailable) "Microphone" else "Microphone (permission denied)"
+                                            )
                                         }
                                         IconButton(onClick = { showGrid = !showGrid }) {
                                             Icon(
@@ -269,6 +277,20 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel) {
                                 }
                             }
                         }
+                    }
+                }
+
+                if (!isAudioAvailable) {
+                    Surface(
+                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 112.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Text(
+                            "Microphone permission denied — recording silently",
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            style = MaterialTheme.typography.labelMedium
+                        )
                     }
                 }
 
