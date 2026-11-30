@@ -205,3 +205,13 @@ F-Droid, or IzzyOnDroid listing.
 GPL v3. See [LICENSE](LICENSE).
 
 ---
+
+## Verified on hardware
+
+| Device | Android | What was checked |
+|---|---|---|
+| Pixel 9 | 16 | preview, HDR clamp (60fps disabled, 30fps selected), permission denial and return, Save All over 3 chunks (502.4s, 15,059 frames), export-time alignment inside one frame |
+| Realme 7 | 12 | landscape settings and scrolling, recording on API 31, chunk rotation gap ~1.2s, Save All end alignment |
+
+Capability-rich combinations that no available device exposes (4K with 60fps and 10-bit HDR) are
+covered by tests and emulator runs only.
