@@ -1,144 +1,197 @@
 # ATROPOS
 **Open-source continuous rolling-buffer camera for Android**
 
-> [!NOTE]  
-> **Provisional README (v0.0.3)**
-> 
-> Atropos is currently in an early **PoC Alpha** stage. This README is provisional and will expand as the project grows. While the core rolling-buffer pipeline and video cutting features are functional, please review the [Known Issues](#known-issues) before use. 
+> **Status: planned v1.0.0, unreleased.**
 >
-> **Development Lifecycle:** Following the upcoming minor release (`v0.1.0`), development will transition to a standard Gitflow workflow. New features will be pushed to the `dev` branch and routinely merged into `master`. Signed release APKs will also become available at that time (currently only Debug builds are provided).
+> `dev` carries four merged features: capability-gated camera controls, permission onboarding, the
+> CI/release workflows, and Save All merging. There is no `v1.0.0` tag and no signed release APK yet.
+> Read [Known Issues](#known-issues) before relying on it.
 
-[![Version](https://img.shields.io/badge/Version-v0.0.3-blue?style=flat-square&logo=android)](https://github.com/Animesh-Varma/Atropos/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-green.svg?style=flat-square)](https://github.com/Animesh-Varma/Atropos/blob/master/LICENSE)
 
-In Greek mythology, Atropos is the Fate who cuts the thread of time!
-
-Atropos is a continuous recording app designed to act like a personal dashcam for everyday use. Once started, it records video continuously, saving it into a rolling buffer. When the buffer is full, the oldest footage is seamlessly overwritten by the newest! You never miss a moment, and you never fill up your phone's storage with gigabytes of dead footage! 
-
-When something interesting happens, simply stop the recording, cut your desired clip from the buffer, and save it!
+Atropos records continuously into a rolling buffer, keeps the last few minutes, and lets you cut a
+clip out of that buffer and save it. It is built for the case where something happens and you did not
+press record in time.
 
 ---
 
-## Downloads
+## What is on dev for the planned v1.0.0
 
-*Note: Atropos is not yet available on any distribution stores (Google Play, F-Droid, IzzyOnDroid). Currently, only pre-release Debug APKs are available via GitHub.*
-
-<div align="left">
-  <a href="https://github.com/Animesh-Varma/Atropos/releases">
-    <img alt="Get it on GitHub" src="https://raw.githubusercontent.com/Kunzisoft/Github-badge/main/get-it-on-github.png" height="85">
-  </a>
-</div>
-
----
-
-<h3 align="center">Contents</h2>
-
-<p align="center">
-  <a href="#features">Features</a> •
-  <a href="#how-it-works">How It Works</a> •
-  <a href="#screenshots">Screenshots</a> •
-  <a href="#known-issues">Known Issues</a>
-  <br>
-  <a href="#roadmap">Roadmap</a> •
-  <a href="#technical-stack">Tech Stack</a> •
-  <a href="#build-instructions">Build</a> •
-  <a href="#contact">Contact</a>
-</p>
-
----
-
-## Features
-
-- **Gapless Rolling Buffer:** Records continuously in sequential chunks. The app quietly deletes older segments as new ones are created, ensuring you only ever keep the last few minutes of action.
-- **Eco-Mode:** Video recording is a battery-heavy task. To mitigate this, Atropos automatically unbinds the screen preview after 1 minute of inactivity, plunging the screen into a true-black OLED power-saving mode while the camera continues to record in the background. 
-- **Built-in Editor & Cutter:** Scrub through your recent buffer using a custom ExoPlayer-powered multi-slider. Isolate the exact moment you want to keep, and export it instantly.
-- **Advanced Camera Controls:** Features native hardware OIS (Optical Image Stabilization) forcing, 10-bit HDR video toggles, and dynamic target FPS/Resolution settings. 
-- **Material 3 Interface:** Features a sleek side-drawer for quick toggles (torch, dynamic mic mute, rule-of-thirds grid), pinch-to-zoom with a fading pill overlay, and tap-to-focus with auto-exposure reset.
+- **Capability-gated camera controls.** Resolution, frame rate, 10-bit HDR, and OIS are enabled from
+  the selected camera's `CameraCharacteristics` instead of being offered blindly. Unsupported options
+  stay visible and greyed out, with the reason where it matters.
+- **Quality × fps × HDR tuple validation, learned at runtime.** Some devices support 4K, 60fps, and
+  10-bit HDR individually but not together. Invalid tuples are disabled, the selection is clamped, and
+  if a permissive advertisement is rejected at bind time the app records that tuple for the session
+  and falls back to the last configuration that worked.
+- **Frame-rate request policy.** An fps option means "at least this rate": the app requests an
+  advertised range that contains it and lets the camera choose within that range. Exact `(fps,fps)` is
+  preferred when advertised. With 10-bit HDR on, fps above the device's HDR ceiling is disabled and the
+  selection is clamped to the ceiling, with a one-shot message when that happens.
+- **No keyframe-free freeze.** A recording that produces no video keyframe inside a bounded window is
+  aborted, the tuple is marked unsupported for the session, and the app restores the last good
+  configuration instead of showing a running timer over a frozen feed.
+- **Scrollable camera settings.** The settings dialog is height-constrained and scrollable, so fps and
+  OIS stay reachable in landscape as well as portrait.
+- **Permission onboarding.** First run explains camera (required) and microphone (optional), a denial
+  state says what is blocked and links to system settings, and returning to the app re-checks
+  permissions without a relaunch. Denying the microphone records silent video and the UI says so.
+- **Save All merges the buffer.** The action stitches every buffered chunk into one file through the
+  same Media3 Transformer pipeline as the editor, records chunk start offsets at capture time to
+  subtract real overlap, validates the output duration, and keeps the sources on failure. On the
+  Pixel 9, three chunks produced one 502.4s h264+AAC file with 15,059 frames in 48s; the merged start
+  offset matches the source start offset, so the merge is faithful.
+- **CI and release workflows.** GitHub Actions builds and tests on `dev`, and a `v*` tag produces a
+  release with an APK, `SHA256SUMS`, and notes from a template. Versions come from the tag, not from
+  hand-edited fields. Signing is used only when the signing secrets exist; otherwise the artifact is
+  unsigned and the notes say so. These workflows have not run on GitHub Actions yet.
 
 ---
 
-## How It Works
+## How the buffer works
 
-### **The Buffer Logic**
-To provide a perfectly seamless editing experience, Atropos records slightly more footage than it actually shows you. 
+Atropos records in sequential 3-minute chunks. It keeps a 9-minute internal buffer (three chunks) and
+exposes a 6-minute editing window, so deleting the oldest chunk never punches a hole in the timeline.
+The pill at the top of the screen shows session time against available buffer, for example
+`07:27 | 06:00`.
 
-Internally, the app maintains a **9-minute hardware buffer** (broken into three precise 3-minute chunks). However, the UI strictly clamps your preview and editing timeline to a **6-minute window**. 
-
-This "virtual cropping" ensures that even when the background engine is aggressively deleting an old chunk and spinning up a new one, your editing timeline remains completely gapless and stable. The pill at the top of the UI displays your current session time versus the available buffer size (e.g., `07:27 | 06:00`).
-
-### **Video Exporting**
-Atropos utilizes `media3-transformer` for lossless, rapid multi-chunk stitching. When you select a specific cut in the Editor, the app seamlessly stitches the underlying 3-minute chunks together and trims them down to your exact bounds before exporting to your Gallery.
+Stopping or taking a snapshot can open the editor, which maps the buffer onto an ExoPlayer timeline
+for trimming.
 
 ---
 
-## Screenshots
+## Build
 
-<details open>
-<summary><b>Click here to view App Screenshots</b></summary>
-<br>
+Requirements:
 
-<div align="center">
+- JDK 21
+- Android SDK 36 (`compileSdk = 36`, `targetSdk = 36`, `minSdk = 26`)
+- A device or emulator running Android 8.0 or newer
 
-| Main UI & Controls | Hardware Settings | Eco-Mode (Power Saving) | Built-In Video Cutter |
-|:---:|:---:|:---:|:---:|
-| <img src="assets/02_main_ui.png" alt="Main UI" width="200"> | <img src="assets/03_settings.png" alt="Settings" width="200"> | <img src="assets/05_eco_mode.png" alt="Eco Mode" width="200"> | <img src="assets/08_editor.png" alt="Editor" width="200"> |
-| Live preview featuring Material 3 side-drawer, grid, and recording controls. | Dynamic rebinding for Resolution, FPS, 10-bit HDR, and native OIS. | Unbinds the screen after 1 minute to aggressively save battery while recording. | Map the global timeline across ExoPlayer playlists to seamlessly scrub and cut. |
+Point Gradle at the SDK (Android Studio writes this for you):
 
-</div>
+```properties
+# local.properties
+sdk.dir=/path/to/Android/sdk
+```
 
-</details>
+Build the debug APK:
+
+```bash
+./gradlew assembleDebug
+# app/build/outputs/apk/debug/app-debug.apk
+```
+
+Build a release APK locally (unsigned unless signing variables are set):
+
+```bash
+./gradlew assembleRelease
+```
+
+## Tests
+
+Unit tests:
+
+```bash
+./gradlew testDebugUnitTest
+```
+
+Instrumentation tests run on a connected device or emulator. On `dev` these include the merge,
+real-recorder, and retention suites for Save All, plus the example instrumentation tests. The Editor
+alignment test lives on the parked `fix/av-start-offset` branch.
+
+```bash
+./gradlew connectedDebugAndroidTest
+```
+
+If more than one device is attached, select one:
+
+```bash
+ANDROID_SERIAL=emulator-5554 ./gradlew connectedDebugAndroidTest
+```
+
+The release tag parser has a small self-test used by CI:
+
+```bash
+bash scripts/release-version-test.sh
+```
+
+---
+
+## Releases and distribution
+
+There is **no signed release yet**, and no `v1.0.0` tag exists. Version fields on `dev` fall back to
+`0.0.3` / `3` for local builds; the release workflow derives them from a tag. Signing needs four
+repository secrets (`KEYSTORE_BASE64`, `KEY_ALIAS`, `STORE_PASSWORD`, `KEY_PASSWORD`). Without them the
+workflow builds `app-release-unsigned.apk`, attaches it, and states in the notes that it is unsigned.
+No keystore or password is stored in this repository, and no signature is faked.
+
+A `v<major>.<minor>.<patch>` tag drives the release. `versionName` is the tag without `v`;
+`versionCode` is `major * 10000 + minor * 100 + patch`, so `v1.2.3` becomes `1.2.3` / `10203`. Releases
+are marked **pre-release** until Atropos is actually distributed somewhere. There is no Play Store,
+F-Droid, or IzzyOnDroid listing. The workflows have never been executed on a GitHub runner.
 
 ---
 
 ## Known Issues
 
-As `v0.0.3` is an early Proof-of-Concept alpha, the following issues are known and actively being worked on:
-
-- **Hardware Availability Crashes:** The UI controls (4K, 60fps, etc.) do not currently poll your specific device's camera hardware availability. Selecting a configuration your phone does not support (e.g., forcing 4K on a 1080p sensor) *will* crash the app.
-- **Bulk Saving Behavior:** The "stitching" engine works perfectly in the Editor/Cut menu. However, if you click the "Save All" button to bypass the editor, it does not currently merge the files. It will dump the raw, unstitched 3-minute MP4 chunks into your gallery.
-- **Barebones UI:** The user interface is currently very minimal and lacks visual polish, animations, and an app icon.
-- **Hardcoded Buffer:** The 6-minute UI buffer (and 9-minute internal buffer) is currently hardcoded and cannot be adjusted by the user. 
-- **Distribution:** Not yet available on Play Store, F-Droid, or IzzyOnDroid.
+- **Capability-rich combinations are emulator-verified only.** 4K + 60fps + 10-bit HDR tuple
+  behaviour, exact frame-rate acceptance, and per-device tuple rejection were exercised on Android
+  emulators. The Pixel 9 run covers the HDR-30 path; there is no wider physical matrix.
+- **Physical coverage is two devices.** A Pixel 9 (Android 16) and a Realme 7 (Android 12), plus
+  Android 13 and Android 16 emulators. No other hardware has been tested.
+- **Frame rate is a floor, not a promise.** A selected fps requests an advertised range that contains
+  it; the camera may deliver a different rate inside that range. The UI does not claim an exact rate.
+- **10-bit HDR is capped at 30fps on the Pixel 9.** With HDR on, 60fps is disabled and 30fps is
+  selected; preview renders. Other devices may have different HDR limits.
+- **Audio leads video by about 225ms in every recording.** Source chunks measured video starts at
+  0.2259s and 0.1876s with audio at 0.0000s. The cause is capture-side; the merge is faithful and
+  reproduces the same start offset. `fix/av-start-offset` attempted a fix and is parked after four
+  gates, red at 96.9ms on a full-chunk span. This is a known sync defect in v1.0.0.
+- **A partial final chunk can end about 56ms short on audio in merged output.** Measured on the merge
+  path; the parked `fix/av-start-offset` branch is the pending work for it.
+- **Save All verification is narrow.** The shipped Pixel 9 run is one full-buffer merge: 3 chunks,
+  502.4s, h264+AAC, 15,059 frames, 48s export, with source and merged start offsets equal. It is one
+  run, not a matrix.
+- **OIS is not universal.** Optical stabilization is disabled and explained on lenses that do not
+  advertise it. Several test profiles report no OIS at all.
+- **Permission onboarding is device-verified on one phone.** Pixel 9: deny camera, open settings,
+  grant, return, and the preview recovers without a relaunch. There is no lifecycle or instrumented
+  test for resume-recheck.
+- **Release workflows have not run on a runner.** The YAML and scripts are on `dev`; the hosted
+  workflow, artifact upload, and release publication are unexercised until a tag exists.
+- **No v1.0.0 tag, no keystore, no signed release.** The release path is unsigned until signing secrets are set.
+- **Barebones UI.** The interface is still minimal and has no app icon or finished visual polish.
+- **Hardcoded buffer.** The 6-minute editing window and 9-minute internal buffer are fixed; there is no
+  setting to change chunk size, buffer length, or storage limits.
+- **No store distribution.** Nothing is available on Play Store, F-Droid, or IzzyOnDroid.
 
 ---
 
 ## Roadmap
 
-Development is highly active. Major planned features include:
-
-- **Configurable Settings:** Allow users to define their own buffer limits, chunk sizes, and storage constraints.
-- **Hardware Polling:** Dynamically gray out unsupported camera settings based on the device's `Camera2` characteristics.
-- **Slow-Motion Mode:** Implementing high-framerate buffer support.
-- **Documentation:** A detailed docs tab within the app explaining the buffer logic and hardware configurations.
-- **Complete App Branding:** Custom icon and polished Material You themes.
+- Capture-side audio/video start offset (parked branch `fix/av-start-offset`).
+- Physical-device verification matrix beyond the Pixel 9 and Realme 7.
+- Signed releases once a keystore is available; then a stable, non-pre-release build.
+- Configurable buffer limits and chunk sizes.
+- Slow-motion capture with a high-frame-rate buffer.
+- Higher-fidelity HDR and stabilization reporting per lens.
 
 ---
 
-## Technical Stack
+## Technical stack
 
 - **Language:** Kotlin
 - **UI:** Jetpack Compose (Material 3)
-- **Camera Engine:** CameraX (with Camera2Interop for native hardware manipulation)
-- **Media Playback:** Media3 ExoPlayer
-- **Media Processing:** Media3 Transformer (for lossless stitching and trimming)
-- **Architecture:** MVVM + UDF with State Machines (`AtroposUiState`)
+- **Camera:** CameraX with Camera2Interop, `CameraCharacteristics` capability probing
+- **Playback:** Media3 ExoPlayer
+- **Processing:** Media3 Transformer for trimming and Save All merging
+- **Architecture:** MVVM with a single `AtroposUiState` state machine
 
 ---
 
-## Build Instructions
+## License
 
-Ensure you have the latest Android Studio and JDK 17+.
-
-```bash
-git clone https://github.com/Animesh-Varma/Atropos.git
-cd Atropos
-./gradlew assembleDebug
-```
+GPL v3. See [LICENSE](LICENSE).
 
 ---
-
-## Contact
-
-**Note:** I am a high school student building this project in my spare time. My foray into Android development and advanced media pipelines is an ongoing learning process, so contributors, pull requests, and general advice are always more than welcome!
-
-Email: `atropos@animeshvarma.dev`

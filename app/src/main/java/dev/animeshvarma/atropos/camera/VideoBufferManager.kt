@@ -4,16 +4,14 @@ import android.annotation.SuppressLint
 import android.Manifest
 import android.content.pm.PackageManager
 import android.content.ContentValues
+import android.os.SystemClock
 import android.content.Context
-import android.net.Uri
-import android.os.Build
-import android.provider.MediaStore
 import android.util.Log
 import androidx.camera.video.*
 import androidx.core.content.ContextCompat
+import dev.animeshvarma.atropos.util.VideoExporter
 import kotlinx.coroutines.*
 import java.io.File
-import java.io.FileInputStream
 import java.util.LinkedList
 
 class VideoBufferManager(private val context: Context) {
@@ -26,6 +24,10 @@ class VideoBufferManager(private val context: Context) {
     internal var chunkDurationMs = 3 * 60_000L
 
     private val chunkQueue = LinkedList<File>()
+    private val chunkStartWallMs = mutableMapOf<String, Long>()
+
+    @Volatile
+    private var exportInProgress = false
     private var activeRecording: Recording? = null
     private var chunkingJob: Job? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -39,6 +41,8 @@ class VideoBufferManager(private val context: Context) {
     /** Invoked when a recording stalls (no keyframe); caller should restore the last good config. */
     var onRecordingStalled: ((String) -> Unit)? = null
     private var pendingFinalizeAction: (() -> Unit)? = null
+    /** True between asking the encoder to stop and the Finalize event landing. */
+    private var awaitingFinalize = false
 
     /** Test hook: override `pendingRecording.start(...)`. Default uses CameraX. */
     internal var startRecordingHook: ((PendingRecording, (VideoRecordEvent) -> Unit) -> Unit)? = null
@@ -119,7 +123,8 @@ class VideoBufferManager(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun startRollingBuffer() {
         if (chunkingJob?.isActive == true) return
-
+        // A snapshot request from before this run is stale.
+        pendingFinalizeAction = null
         chunkingJob = scope.launch(Dispatchers.Main) {
             var currentStart: CompletableDeferred<Unit>? = null
             var currentFinalize: CompletableDeferred<Unit>? = null
@@ -253,10 +258,11 @@ class VideoBufferManager(private val context: Context) {
                 onCameraError?.invoke("Recording stopped unexpectedly: ${safeReason(e)}")
             } finally {
                 // startDeferred/finalizeDeferred always completed; active recording stopped; job cleared.
+                // Keep pendingFinalizeAction: a cancelled snapshot still needs the Finalize event to
+                // run its export after the last chunk is queued.
                 currentStart?.complete(Unit)
                 currentFinalize?.complete(Unit)
                 stopActiveRecordingQuietly()
-                pendingFinalizeAction = null
             }
         }
     }
@@ -269,7 +275,12 @@ class VideoBufferManager(private val context: Context) {
         chunkFile: File
     ) {
         when (event) {
-            is VideoRecordEvent.Start -> startDeferred.complete(Unit)
+            is VideoRecordEvent.Start -> {
+                // Capture-time offset, written when recording actually starts.
+                // Kept across rebind/reconnect; removed only on eviction/clear.
+                chunkStartWallMs[chunkFile.name] = SystemClock.elapsedRealtime()
+                startDeferred.complete(Unit)
+            }
             is VideoRecordEvent.Status -> {
                 if (event.recordingStats.numBytesRecorded > 0L) firstFrameDeferred.complete(Unit)
                 val pastFilesSize = chunkQueue.sumOf { it.length() }
@@ -281,17 +292,22 @@ class VideoBufferManager(private val context: Context) {
                 firstFrameDeferred.complete(Unit) // Failsafe: don't stall on a finalize
                 startDeferred.complete(Unit) // Failsafe
 
-                if (!event.hasError() || event.error == VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA) {
-                    if (chunkFile.exists() && chunkFile.length() > 0) manageQueue(chunkFile)
-                    else chunkFile.delete()
-                } else {
-                    Log.e(TAG, "Chunk Error: ${event.error}")
-                    if (chunkFile.exists()) chunkFile.delete()
-                }
+                try {
+                    if (!event.hasError() || event.error == VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA) {
+                        if (chunkFile.exists() && chunkFile.length() > 0) manageQueue(chunkFile)
+                        else chunkFile.delete()
+                    } else {
+                        Log.e(TAG, "Chunk Error: ${event.error}")
+                        if (chunkFile.exists()) chunkFile.delete()
+                    }
 
-                pendingFinalizeAction?.invoke()
-                pendingFinalizeAction = null
-                finalizeDeferred.complete(Unit)
+                    // Runs after the chunk is queued, so a snapshot sees every finalized chunk.
+                    pendingFinalizeAction?.invoke()
+                    pendingFinalizeAction = null
+                } finally {
+                    awaitingFinalize = false
+                    finalizeDeferred.complete(Unit)
+                }
             }
         }
     }
@@ -309,20 +325,25 @@ class VideoBufferManager(private val context: Context) {
     }
 
     fun pauseForSnapshot(onComplete: () -> Unit) {
+        pendingFinalizeAction = onComplete
         chunkingJob?.cancel()
         chunkingJob = null
         if (activeRecording != null) {
-            pendingFinalizeAction = onComplete
+            // The Finalize event runs the action after the chunk is finalized and queued.
             stopActiveRecordingQuietly()
-        } else {
+        } else if (!awaitingFinalize) {
+            // Nothing in flight: the buffer is already stable.
+            pendingFinalizeAction = null
             onComplete()
         }
+        // Otherwise a chunk is finalizing; its Finalize event will run the action.
     }
 
     /** `stop()` guarded + timeout-bounded; active recording cleared. */
     private fun stopActiveRecordingQuietly() {
         val recording = activeRecording ?: return
         activeRecording = null
+        awaitingFinalize = true
         try {
             recording.stop()
         } catch (t: Throwable) {
@@ -334,6 +355,7 @@ class VideoBufferManager(private val context: Context) {
     suspend fun stopWithTimeout(timeoutMs: Long = STOP_TIMEOUT_MS) {
         val recording = activeRecording ?: return
         activeRecording = null
+        awaitingFinalize = true
         withTimeoutOrNull(timeoutMs) {
             try {
                 recording.stop()
@@ -362,58 +384,76 @@ class VideoBufferManager(private val context: Context) {
     private fun safeReason(e: Throwable): String =
         e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
 
-    private fun manageQueue(newChunk: File) {
+    internal fun manageQueue(newChunk: File) {
         chunkQueue.add(newChunk)
         while (chunkQueue.size > maxChunks) {
             val oldest = chunkQueue.removeFirst()
+            chunkStartWallMs.remove(oldest.name)
             if (oldest.exists()) oldest.delete()
         }
     }
 
+    /** Capture start offsets (elapsedRealtime ms) for buffered chunks; used by the merger. */
+    internal fun chunkStartOffsetsMs(): Map<String, Long> = chunkStartWallMs.toMap()
+
     fun getBufferedFiles(): List<File> {
-        return bufferDirectory.listFiles()
-            ?.filter { it.extension == "mp4" && it.length() > 0 }
-            ?.sortedBy { it.name } ?: emptyList()
+        // Only finalized chunks are mergeable. Listing the directory would also
+        // pick up the chunk still being written and any remux temp, which lack a
+        // moov atom and make the merge reject the whole buffer.
+        return chunkQueue.filter { it.exists() && it.length() > 0 }
     }
 
     fun clearBuffer() {
+        // Never consume the source chunks while Save All is still exporting.
+        if (exportInProgress) {
+            Log.w("AtroposBuffer", "clearBuffer skipped: Save All export in progress")
+            return
+        }
         bufferDirectory.listFiles()?.forEach { it.delete() }
         chunkQueue.clear()
+        chunkStartWallMs.clear()
         onSizeUpdated?.invoke(0f)
     }
 
-    fun exportBufferToGallery(onComplete: () -> Unit) {
-        scope.launch(Dispatchers.IO) {
-            val filesToSave = getBufferedFiles()
-            filesToSave.forEachIndexed { index, file ->
-                saveVideoToMediaStore(file, "Atropos_Buffer_${System.currentTimeMillis()}_Part${index + 1}")
-            }
-            withContext(Dispatchers.Main) { onComplete() }
+    /**
+     * "Save All": stitch every buffered chunk into one file through the same
+     * Media3 Transformer pipeline as the Editor. Source chunks are never
+     * deleted here; on failure the caller keeps them and shows the error.
+     */
+    fun exportBufferToGallery(onComplete: () -> Unit, onError: (Exception) -> Unit) {
+        if (exportInProgress) {
+            onError(Exception("Save All is already running."))
+            return
         }
-    }
-
-    private fun saveVideoToMediaStore(file: File, title: String) {
-        val resolver = context.contentResolver
-        val contentValues = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, "$title.mp4")
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/Atropos")
-                put(MediaStore.Video.Media.IS_PENDING, 1)
-            }
+        val files = getBufferedFiles()
+        if (files.isEmpty()) {
+            // Distinguish "nothing recorded" from "the chunk is still finalizing", the
+            // state during a snapshot taken while the last chunk is being written.
+            val unfinished = bufferDirectory.listFiles()?.any { it.extension == "mp4" } == true
+            onError(
+                if (unfinished) {
+                    Exception("The current chunk is still being finalized. Try Save All again in a moment.")
+                } else {
+                    Exception("No buffered video to merge.")
+                }
+            )
+            return
         }
-        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY) else MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        val uri: Uri? = resolver.insert(collection, contentValues)
-        uri?.let {
-            resolver.openOutputStream(it)?.use { outStream ->
-                FileInputStream(file).use { inStream -> inStream.copyTo(outStream) }
+        exportInProgress = true
+        Log.i("AtroposBuffer", "Save All: files=${files.size} offsets=${chunkStartWallMs.size}")
+        VideoExporter.exportMergedVideo(
+            context = context,
+            files = files,
+            startOffsetsMs = chunkStartWallMs.toMap(),
+            onSuccess = {
+                exportInProgress = false
+                onComplete()
+            },
+            onError = { e ->
+                exportInProgress = false
+                onError(e)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                contentValues.clear()
-                contentValues.put(MediaStore.Video.Media.IS_PENDING, 0)
-                resolver.update(it, contentValues, null, null)
-            }
-        }
+        )
     }
 
     fun setMicMuted(isMuted: Boolean) {

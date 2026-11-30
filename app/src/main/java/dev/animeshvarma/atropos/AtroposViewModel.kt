@@ -86,6 +86,21 @@ class AtroposViewModel : ViewModel() {
         _uiState.update { it.copy(currentMode = AppMode.EDITOR) }
     }
 
+    /** Save All result surfaced to the UI; cleared after the snackbar consumes it. */
+    fun saveAllFailed(error: Exception) {
+        val reason = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+        val message = if (reason.contains("Raw chunks kept", ignoreCase = true)) {
+            if (reason.startsWith("Save All", ignoreCase = true)) reason else "Save All failed: $reason"
+        } else {
+            "Save All failed: $reason. Raw chunks kept."
+        }
+        _uiState.update { it.copy(saveAllError = message) }
+    }
+
+    fun clearSaveAllError() {
+        _uiState.update { it.copy(saveAllError = null) }
+    }
+
     fun updateRealSize(sizeMb: Float) {
         _uiState.update { it.copy(currentBufferSizeMb = sizeMb) }
     }

@@ -47,5 +47,8 @@ data class AtroposUiState(
 
     // Session learning: tuples the hardware rejected at bind time, and the last config that worked
     val rejectedCombinations: Set<CameraCombination> = emptySet(),
-    val lastKnownGoodCombination: CameraCombination? = null
+    val lastKnownGoodCombination: CameraCombination? = null,
+
+    // Save All result surfaced to the UI (snackbar), separate from other state
+    val saveAllError: String? = null
 )

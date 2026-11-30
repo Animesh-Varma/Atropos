@@ -1,5 +1,6 @@
 package dev.animeshvarma.atropos.ui.screens
 
+import android.util.Log
 import android.widget.Toast
 import androidx.compose.animation.*
 import androidx.compose.foundation.background
@@ -90,6 +91,14 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel, isAudioAvailable: Boolea
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     val bufferManager = remember { VideoBufferManager(context) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    // UI surface for Save All failures: state is shown once, then cleared.
+    LaunchedEffect(uiState.saveAllError) {
+        val message = uiState.saveAllError ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message)
+        viewModel.clearSaveAllError()
+    }
 
     // UI Flags for floating dialogs over the active background recording
     var showSnapshotDialog by remember { mutableStateOf(false) }
@@ -110,7 +119,6 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel, isAudioAvailable: Boolea
     }
 
     // Visible surface for camera errors instead of a crash
-    val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(uiState.cameraError) {
         val message = uiState.cameraError
         if (message != null) {
@@ -427,10 +435,18 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel, isAudioAvailable: Boolea
                     showSnapshotDialog = false
                     Toast.makeText(context, "Saving Full Buffer to Gallery...", Toast.LENGTH_SHORT).show()
                     bufferManager.pauseForSnapshot {
-                        bufferManager.exportBufferToGallery {
-                            viewModel.stopRecording()
-                            Toast.makeText(context, "Saved Successfully!", Toast.LENGTH_LONG).show()
-                        }
+                        bufferManager.exportBufferToGallery(
+                            onComplete = {
+                                viewModel.stopRecording()
+                                Toast.makeText(context, "Saved Successfully!", Toast.LENGTH_LONG).show()
+                            },
+                            onError = { e ->
+                                // Keep the raw chunks and resume recording; surface the failure visibly.
+                                Log.w("AtroposSaveAll", "Save All failed: ${e.javaClass.simpleName}: ${e.message}", e)
+                                viewModel.saveAllFailed(e)
+                                bufferManager.startRollingBuffer()
+                            }
+                        )
                     }
                 },
                 onCancel = {
@@ -462,7 +478,7 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel, isAudioAvailable: Boolea
             )
         }
 
-        // Visible camera error surface (Material 3 snackbar)
+        // Visible camera error/notice and Save All failure surface (Material 3 snackbar)
         SnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 96.dp)
