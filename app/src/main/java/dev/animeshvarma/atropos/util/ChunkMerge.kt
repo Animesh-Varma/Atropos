@@ -81,6 +81,23 @@ internal object ChunkMerge {
         }
     }
 
+    /**
+     * Move each clip's start to its track-alignment offset, dropping the media
+     * presented before the later track starts (the audio head CameraX anchors to
+     * the earliest sample). The clips' ends and the source durations are unchanged;
+     * the plan's total shrinks by the applied trims so the export duration check
+     * still holds.
+     */
+    fun applyStartTrims(plan: Plan, startTrimMsByFile: Map<File, Long>): Plan {
+        if (startTrimMsByFile.values.all { it <= 0L }) return plan
+        val clips = plan.clips.map { clip ->
+            val trim = (startTrimMsByFile[clip.file] ?: 0L)
+                .coerceIn(0L, maxOf(0L, clip.endMs - 1L))
+            clip.copy(startMs = trim)
+        }
+        return plan.copy(clips = clips, totalDurationMs = clips.sumOf { it.durationMs })
+    }
+
     /** True when the merged file's duration matches the plan within [toleranceMs]. */
     fun durationMatches(plan: Plan, actualDurationMs: Long, toleranceMs: Long = 1_000L): Boolean =
         abs(actualDurationMs - plan.totalDurationMs) <= toleranceMs

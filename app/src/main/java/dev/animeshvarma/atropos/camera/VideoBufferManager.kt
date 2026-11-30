@@ -3,21 +3,14 @@ package dev.animeshvarma.atropos.camera
 import android.annotation.SuppressLint
 import android.Manifest
 import android.content.pm.PackageManager
-import android.content.ContentValues
 import android.os.SystemClock
 import android.content.Context
-import android.media.MediaCodec
-import android.media.MediaExtractor
-import android.media.MediaFormat
-import android.media.MediaMetadataRetriever
-import android.media.MediaMuxer
 import android.util.Log
 import androidx.camera.video.*
 import androidx.core.content.ContextCompat
 import dev.animeshvarma.atropos.util.VideoExporter
 import kotlinx.coroutines.*
 import java.io.File
-import java.nio.ByteBuffer
 import java.util.LinkedList
 
 class VideoBufferManager(private val context: Context) {
@@ -300,10 +293,8 @@ class VideoBufferManager(private val context: Context) {
 
                 try {
                     if (!event.hasError() || event.error == VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA) {
-                        if (chunkFile.exists() && chunkFile.length() > 0) {
-                            normalizeChunkStart(chunkFile)
-                            manageQueue(chunkFile)
-                        } else chunkFile.delete()
+                        if (chunkFile.exists() && chunkFile.length() > 0) manageQueue(chunkFile)
+                        else chunkFile.delete()
                     } else {
                         Log.e(TAG, "Chunk Error: ${event.error}")
                         if (chunkFile.exists()) chunkFile.delete()
@@ -391,158 +382,6 @@ class VideoBufferManager(private val context: Context) {
 
     private fun safeReason(e: Throwable): String =
         e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
-
-    /**
-     * CameraX writes chunks whose tracks do not share a start or an end: video
-     * usually starts later than audio (measured 0.2259s and 0.1876s on the Pixel
-     * 9, 0.0573s on the emulator), and after the start is aligned the audio can
-     * still outlast the video (191ms on a Pixel chunk). Players start at the
-     * earliest track, so the file opens on audio and, in a merge, ends on a frozen
-     * video frame while the audio finishes.
-     *
-     * Remux each chunk once: shift the earlier-starting track forward by the lead
-     * so both start together, then drop the same lead from that track's tail so
-     * the shift does not push it past the other track's end. No sample is removed
-     * from the middle of the recording.
-     */
-    internal fun normalizeChunkStart(file: File): Boolean {
-        val startedAt = SystemClock.elapsedRealtime()
-        val extractor = MediaExtractor()
-        var muxer: MediaMuxer? = null
-        var temp: File? = null
-        return try {
-            extractor.setDataSource(file.absolutePath)
-            var videoTrack = -1
-            var audioTrack = -1
-            for (i in 0 until extractor.trackCount) {
-                val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
-                when {
-                    mime.startsWith("video/") -> videoTrack = i
-                    mime.startsWith("audio/") -> audioTrack = i
-                }
-            }
-            if (videoTrack < 0 || audioTrack < 0) return true
-
-            fun firstSampleUs(track: Int): Long {
-                // Measurement is per-track: leave no other track selected, or
-                // sampleTime reports the earliest sample across all selected ones.
-                for (i in 0 until extractor.trackCount) extractor.unselectTrack(i)
-                extractor.selectTrack(track)
-                extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-                return extractor.sampleTime
-            }
-
-            fun trackDurationUs(track: Int): Long {
-                val format = extractor.getTrackFormat(track)
-                if (!format.containsKey(MediaFormat.KEY_DURATION)) return 0L
-                return format.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(0L)
-            }
-
-            val videoStart = firstSampleUs(videoTrack)
-            val audioStart = firstSampleUs(audioTrack)
-            if (videoStart < 0L || audioStart < 0L) return true
-            // Shift, do not drop: delay the earlier track by the lead so both start
-            // together, then drop the same lead from that track's tail. The tail is
-            // the part the shift pushed past the other track's end; removing it
-            // leaves the recording's own end relationship intact.
-            val videoShiftUs = maxOf(0L, audioStart - videoStart)
-            val audioShiftUs = maxOf(0L, videoStart - audioStart)
-            val shiftUs = maxOf(videoShiftUs, audioShiftUs)
-            if (shiftUs < 10_000L) return true
-
-            val videoDurationUs = trackDurationUs(videoTrack)
-            val audioDurationUs = trackDurationUs(audioTrack)
-            val videoCutoffUs = if (videoShiftUs > 0L && videoDurationUs > 0L) {
-                videoStart + videoDurationUs - videoShiftUs
-            } else Long.MAX_VALUE
-            val audioCutoffUs = if (audioShiftUs > 0L && audioDurationUs > 0L) {
-                audioStart + audioDurationUs - audioShiftUs
-            } else Long.MAX_VALUE
-            val trimVideoTail = videoCutoffUs != Long.MAX_VALUE
-            val trimAudioTail = audioCutoffUs != Long.MAX_VALUE
-            val trimmedUs = when {
-                trimVideoTail -> videoShiftUs
-                trimAudioTail -> audioShiftUs
-                else -> 0L
-            }
-
-            temp = File(file.parentFile, file.nameWithoutExtension + "_norm.mp4")
-            muxer = MediaMuxer(temp.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            val outVideo = muxer.addTrack(extractor.getTrackFormat(videoTrack))
-            val outAudio = muxer.addTrack(extractor.getTrackFormat(audioTrack))
-            runCatching {
-                val retriever = MediaMetadataRetriever()
-                try {
-                    retriever.setDataSource(file.absolutePath)
-                    val rotation = retriever.extractMetadata(
-                        MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
-                    )?.toIntOrNull() ?: 0
-                    muxer.setOrientationHint(rotation)
-                } finally {
-                    retriever.release()
-                }
-            }
-            muxer.start()
-
-            val buffer = ByteBuffer.allocateDirect(8 * 1024 * 1024)
-            val info = MediaCodec.BufferInfo()
-            // Interleave both tracks in file order; writing all video then all audio
-            // produced a malformed H.264 stream for some encoders.
-            extractor.selectTrack(videoTrack)
-            extractor.selectTrack(audioTrack)
-            extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-            while (true) {
-                buffer.clear()
-                val size = extractor.readSampleData(buffer, 0)
-                if (size < 0) break
-                val track = extractor.sampleTrackIndex
-                val ptsUs = extractor.sampleTime
-                if (track == videoTrack || track == audioTrack) {
-                    val shiftUsForTrack = if (track == videoTrack) videoShiftUs else audioShiftUs
-                    val cutoffUs = if (track == videoTrack) videoCutoffUs else audioCutoffUs
-                    // Drop only the tail the shift pushed past the other track's end.
-                    if (ptsUs >= cutoffUs) {
-                        extractor.advance()
-                        continue
-                    }
-                    buffer.position(0)
-                    buffer.limit(size)
-                    info.set(0, size, ptsUs + shiftUsForTrack, extractor.sampleFlags)
-                    muxer.writeSampleData(if (track == videoTrack) outVideo else outAudio, buffer, info)
-                }
-                extractor.advance()
-            }
-            muxer.stop()
-            muxer.release()
-            muxer = null
-            extractor.release()
-
-            if (temp.length() > 0L && file.delete()) {
-                if (!temp.renameTo(file)) {
-                    temp.copyTo(file, overwrite = true)
-                    temp.delete()
-                }
-            } else {
-                temp.delete()
-                return false
-            }
-            Log.i(
-                "AtroposBuffer",
-                "normalized ${file.name}: shifted audio ${audioShiftUs / 1000}ms " +
-                    "video ${videoShiftUs / 1000}ms, trimmed ${trimmedUs / 1000}ms " +
-                    "from the ${if (trimVideoTail) "video" else "audio"} tail " +
-                    "in ${SystemClock.elapsedRealtime() - startedAt}ms"
-            )
-            true
-        } catch (e: Exception) {
-            Log.w("AtroposBuffer", "chunk start normalization failed for ${file.name}: ${e.message}", e)
-            runCatching { muxer?.release() }
-            temp?.delete()
-            false
-        } finally {
-            runCatching { extractor.release() }
-        }
-    }
 
     internal fun manageQueue(newChunk: File) {
         chunkQueue.add(newChunk)

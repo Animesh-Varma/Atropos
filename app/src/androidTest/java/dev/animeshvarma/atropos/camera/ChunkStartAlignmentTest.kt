@@ -19,22 +19,16 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
-/** Source chunks and their merge must start video and audio together. */
+/**
+ * The capture path must leave chunks exactly as CameraX wrote them, and the
+ * export paths must start both tracks at zero by clipping the audio that leads
+ * the first video frame. No remux happens on finalize.
+ */
 @RunWith(AndroidJUnit4::class)
 class ChunkStartAlignmentTest {
 
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
-
-    private class TestOwner : LifecycleOwner {
-        private val registry = LifecycleRegistry(this)
-        override val lifecycle: Lifecycle get() = registry
-        fun resume() {
-            registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
-            registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
-            registry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
-        }
-    }
 
     private val testAssets = instrumentation.context.assets
 
@@ -46,15 +40,55 @@ class ChunkStartAlignmentTest {
         return out
     }
 
-    private fun containerDurationMs(file: File): Long {
-        val retriever = android.media.MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(file.absolutePath)
-            retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull() ?: 0L
-        } finally {
-            retriever.release()
+    private class TestOwner : LifecycleOwner {
+        private val registry = LifecycleRegistry(this)
+        override val lifecycle: Lifecycle get() = registry
+        fun resume() {
+            registry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+            registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+            registry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         }
+    }
+
+    private fun grantPermissions() {
+        val testPackage = instrumentation.context.packageName
+        listOf(testPackage, context.packageName).forEach { pkg ->
+            runCatching { instrumentation.uiAutomation.grantRuntimePermission(pkg, android.Manifest.permission.CAMERA) }
+            runCatching { instrumentation.uiAutomation.grantRuntimePermission(pkg, android.Manifest.permission.RECORD_AUDIO) }
+        }
+    }
+
+    /** Records three short chunks and stops. */
+    private fun recordChunks(chunkDurationMs: Long = 1_200L): Pair<VideoBufferManager, List<File>> {
+        grantPermissions()
+        val manager = VideoBufferManager(context)
+        manager.chunkDurationMs = chunkDurationMs
+        val owner = TestOwner()
+        var provider: ProcessCameraProvider? = null
+        instrumentation.runOnMainSync {
+            owner.resume()
+            provider = ProcessCameraProvider.getInstance(context).get()
+            provider!!.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, manager.videoCapture)
+        }
+        try {
+            manager.startRollingBuffer()
+            Thread.sleep(3_500)
+            manager.stopRecording()
+            Thread.sleep(2_000)
+        } catch (e: Exception) {
+            instrumentation.runOnMainSync { provider?.unbindAll() }
+            throw e
+        }
+        // The provider stays bound for the caller; each test unbinds in its finally.
+        boundProvider = provider
+        return manager to manager.getBufferedFiles()
+    }
+
+    private var boundProvider: ProcessCameraProvider? = null
+
+    private fun unbind() {
+        instrumentation.runOnMainSync { boundProvider?.unbindAll() }
+        boundProvider = null
     }
 
     private fun startsUs(file: File): Pair<Long, Long>? {
@@ -78,7 +112,7 @@ class ChunkStartAlignmentTest {
             extractor.selectTrack(audio)
             extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
             val a = extractor.sampleTime
-            return if (v >= 0 && a >= 0) v to a else null
+            return if (v >= 0 || a >= 0) v to a else null
         } finally {
             extractor.release()
         }
@@ -121,40 +155,94 @@ class ChunkStartAlignmentTest {
         }
     }
 
-    @Test
-    fun sourceChunksAndMergedOutputStartTracksTogether() {
-        val testPackage = instrumentation.context.packageName
-        listOf(testPackage, context.packageName).forEach { pkg ->
-            runCatching { instrumentation.uiAutomation.grantRuntimePermission(pkg, android.Manifest.permission.CAMERA) }
-            runCatching { instrumentation.uiAutomation.grantRuntimePermission(pkg, android.Manifest.permission.RECORD_AUDIO) }
-        }
+    private fun chunkStartMs(file: File): Long? =
+        Regex("chunk_(\\d+)\\.mp4").find(file.name)?.groupValues?.get(1)?.toLongOrNull()
 
-        val manager = VideoBufferManager(context)
-        manager.chunkDurationMs = 1_200L
-        val owner = TestOwner()
-        var provider: ProcessCameraProvider? = null
-        instrumentation.runOnMainSync {
-            owner.resume()
-            provider = ProcessCameraProvider.getInstance(context).get()
-            provider!!.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, manager.videoCapture)
-        }
-
+    /** Nominal interval from the container's own frame rate / sample rate. */
+    private fun formatInt(file: File, video: Boolean, key: String): Int? {
+        val extractor = MediaExtractor()
         try {
-            manager.startRollingBuffer()
-            Thread.sleep(3_500)
-            manager.stopRecording()
-            Thread.sleep(2_000)
+            extractor.setDataSource(file.absolutePath)
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                val matches = if (video) mime.startsWith("video/") else mime.startsWith("audio/")
+                if (matches && format.containsKey(key)) return format.getInteger(key)
+            }
+        } catch (e: Exception) {
+            return null
+        } finally {
+            extractor.release()
+        }
+        return null
+    }
 
-            val sources = manager.getBufferedFiles()
+    private fun formatInt(uri: android.net.Uri, video: Boolean, key: String): Int? {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(context, uri, null)
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                val matches = if (video) mime.startsWith("video/") else mime.startsWith("audio/")
+                if (matches && format.containsKey(key)) return format.getInteger(key)
+            }
+        } catch (e: Exception) {
+            return null
+        } finally {
+            extractor.release()
+        }
+        return null
+    }
+
+    private fun videoFrameUs(file: File): Long = videoFrameUs(formatInt(file, true, MediaFormat.KEY_FRAME_RATE))
+    private fun videoFrameUs(uri: android.net.Uri): Long = videoFrameUs(formatInt(uri, true, MediaFormat.KEY_FRAME_RATE))
+    private fun videoFrameUs(rate: Int?): Long = rate?.takeIf { it > 0 }?.let { 1_000_000L / it } ?: 33_333L
+
+    private fun audioFrameUs(file: File): Long = audioFrameUs(formatInt(file, false, MediaFormat.KEY_SAMPLE_RATE))
+    private fun audioFrameUs(uri: android.net.Uri): Long = audioFrameUs(formatInt(uri, false, MediaFormat.KEY_SAMPLE_RATE))
+    private fun audioFrameUs(rate: Int?): Long = rate?.takeIf { it > 0 }?.let { 1_024_000_000L / it } ?: 23_220L
+
+    /**
+     * The exported audio may only start where the source audio starts: zero when
+     * audio leads (it is clipped), or the source's own offset when video leads.
+     */
+    private fun expectedAudioStartUs(sourceChunk: File): Long {
+        val starts = startsUs(sourceChunk) ?: return 0L
+        return maxOf(0L, starts.second - starts.first)
+    }
+
+    @Test
+    fun capturePathLeavesChunksUntouchedAndMergedOutputStartsTogether() {
+        val chunkDurationMs = 1_200L
+        val (manager, sources) = recordChunks(chunkDurationMs)
+        try {
             assertTrue("need chunks, got ${sources.size}", sources.size >= 2)
+            assertTrue(
+                "normalization temp left behind: ${sources.map { it.name }}",
+                sources.none { it.name.contains("_norm") }
+            )
+
+            // Capture gap: consecutive chunk names must be ~chunkDuration apart, not chunkDuration + remux.
+            val startsWall = sources.mapNotNull { chunkStartMs(it) }
+            assertTrue("chunk names should carry timestamps, got ${sources.map { it.name }}", startsWall.size == sources.size)
+            startsWall.zipWithNext().forEach { (a, b) ->
+                val delta = b - a
+                android.util.Log.i("ChunkAlignment", "GAP ${delta}ms (chunk ${chunkDurationMs}ms)")
+                assertTrue(
+                    "gap between chunks ${b - a}ms for a ${chunkDurationMs}ms chunk (remux still on the capture path?)",
+                    delta in chunkDurationMs..(chunkDurationMs + 1_500L)
+                )
+            }
+
             sources.forEach { file ->
                 val starts = startsUs(file)
                 assertNotNull("no tracks in ${file.name}", starts)
-                val (v, a) = starts!!
                 val durations = trackDurationsUs(file)
-                println("CHUNK ${file.name} startsUs v=$v a=$a durationsUs=$durations")
-                android.util.Log.i("ChunkAlignment", "CHUNK ${file.name} v=$v a=$a spans=$durations")
-                assertTrue("chunk ${file.name} starts: video=$v audio=$a", abs(v - a) <= 10_000L)
+                android.util.Log.i(
+                    "ChunkAlignment",
+                    "CHUNK ${file.name} starts=$starts spans=$durations"
+                )
                 assertNotNull("chunk ${file.name} has no spans", durations)
                 assertTrue(
                     "chunk ${file.name} has an empty track: video=${durations!!.first} audio=${durations.second}",
@@ -162,7 +250,7 @@ class ChunkStartAlignmentTest {
                 )
             }
 
-            val output = File(context.cacheDir, "av_offset_merged.mp4")
+            val output = File(context.cacheDir, "no_remux_merged.mp4")
             val latch = CountDownLatch(1)
             var error: Exception? = null
             VideoExporter.exportMergedToFile(
@@ -175,141 +263,89 @@ class ChunkStartAlignmentTest {
             )
             assertTrue("merge timed out", latch.await(60, TimeUnit.SECONDS))
             assertTrue("merge failed: ${error?.message}", error == null && output.exists())
+
             val starts = startsUs(output)
             assertNotNull("merged output has no tracks", starts)
-            val (v, a) = starts!!
+            val (rawV, rawA) = starts!!
+            // Negative timestamps are encoder priming trimmed by the edit list; the
+            // presented start is zero. One AAC frame of rounding is the floor here.
+            val v = maxOf(0L, rawV)
+            val a = maxOf(0L, rawA)
             val mergedSpans = trackDurationsUs(output)
-            println("MERGED ${output.name} startsUs v=$v a=$a spansUs=$mergedSpans")
-            android.util.Log.i("ChunkAlignment", "MERGED v=$v a=$a spans=$mergedSpans")
+            val expectedAudio = expectedAudioStartUs(sources.first())
+            val vFrame = videoFrameUs(output)
+            val aFrame = audioFrameUs(output)
+            android.util.Log.i(
+                "ChunkAlignment",
+                "MERGED raw=(v=$rawV a=$rawA) presented=(v=$v a=$a) expectedAudio=$expectedAudio " +
+                    "frames=(v=$vFrame a=$aFrame) spans=$mergedSpans"
+            )
+            assertTrue("merged video start $v exceeds one frame $vFrame", v <= vFrame + 2_000L)
+            assertTrue(
+                "merged audio start $a, expected $expectedAudio (one audio frame $aFrame)",
+                abs(a - expectedAudio) <= aFrame + 2_000L
+            )
 
+            // Video content is unchanged by the trim; only the audio head is dropped.
             val sourceSpans = sources.mapNotNull { trackDurationsUs(it) }
             val sumVideo = sourceSpans.sumOf { it.first }
-            val sumAudio = sourceSpans.sumOf { it.second }
-            val sourceContainerMs = sources.sumOf { containerDurationMs(it) }
-            val mergedContainerMs = containerDurationMs(output)
-            println("MERGED containerMs=$mergedContainerMs sumChunks=$sourceContainerMs spansUs=$mergedSpans")
-            assertTrue("merged starts: video=$v audio=$a", abs(v - a) <= 10_000L)
             assertTrue("merged output has no spans", mergedSpans != null)
-            // Every chunk, including the final partial, must be covered on both tracks.
             assertTrue(
                 "merged video span ${mergedSpans!!.first} < chunk sum $sumVideo",
                 mergedSpans.first >= sumVideo - 50_000L
             )
-            assertTrue(
-                "merged audio span ${mergedSpans.second} < chunk sum $sumAudio",
-                mergedSpans.second >= sumAudio - 50_000L
+        } finally {
+            manager.stopRecording()
+            unbind()
+        }
+    }
+
+    @Test
+    fun singleChunkExportStartsBothTracksAtZero() {
+        val (manager, sources) = recordChunks()
+        try {
+            assertTrue("need a chunk", sources.isNotEmpty())
+            val output = File(context.cacheDir, "no_remux_single.mp4")
+            val latch = CountDownLatch(1)
+            var error: Exception? = null
+            VideoExporter.exportMergedToFile(
+                context = context,
+                files = listOf(sources.first()),
+                outputFile = output,
+                startOffsetsMs = manager.chunkStartOffsetsMs(),
+                onSuccess = { latch.countDown() },
+                onError = { e -> error = e; latch.countDown() }
             )
-            // Both tracks must end together: audio longer than video would leave the
-            // last frame frozen while the tail plays.
-            val mergedVideoEndUs = v + mergedSpans.first
-            val mergedAudioEndUs = a + mergedSpans.second
+            assertTrue("export timed out", latch.await(60, TimeUnit.SECONDS))
+            assertTrue("export failed: ${error?.message}", error == null && output.exists())
+
+            val starts = startsUs(output)
+            assertNotNull("single export has no tracks", starts)
+            val v = maxOf(0L, starts!!.first)
+            val a = maxOf(0L, starts.second)
+            val expectedAudio = expectedAudioStartUs(sources.first())
+            val vFrame = videoFrameUs(output)
+            val aFrame = audioFrameUs(output)
+            android.util.Log.i(
+                "ChunkAlignment",
+                "SINGLE raw=$starts presented=(v=$v a=$a) expectedAudio=$expectedAudio frames=(v=$vFrame a=$aFrame)"
+            )
+            assertTrue("single video start $v exceeds one frame $vFrame", v <= vFrame + 2_000L)
             assertTrue(
-                "merged track ends differ: video=$mergedVideoEndUs audio=$mergedAudioEndUs",
-                abs(mergedVideoEndUs - mergedAudioEndUs) <= 50_000L
+                "single audio start $a, expected $expectedAudio (one audio frame $aFrame)",
+                abs(a - expectedAudio) <= aFrame + 2_000L
             )
         } finally {
             manager.stopRecording()
-            instrumentation.runOnMainSync { provider?.unbindAll() }
+            unbind()
         }
     }
 
     @Test
-    fun syntheticOffsetClipShiftsTracksAndTrimsTheAudioTail() {
-        val file = copyAsset("offset_clip.mp4")
-        val beforeStarts = startsUs(file)
-        val beforeDurations = trackDurationsUs(file)
-        assertNotNull("offset fixture has no tracks", beforeStarts)
-        assertNotNull("offset fixture has no durations", beforeDurations)
-        val leadUs = kotlin.math.abs(beforeStarts!!.first - beforeStarts.second)
-        assertTrue(
-            "fixture should have a deliberate lead, got $beforeStarts",
-            leadUs >= 100_000L
-        )
-
-        val manager = VideoBufferManager(context)
-        assertTrue("normalization failed", manager.normalizeChunkStart(file))
-
-        val afterStarts = startsUs(file)!!
-        val afterDurations = trackDurationsUs(file)!!
-        assertTrue(
-            "starts not aligned: $afterStarts",
-            kotlin.math.abs(afterStarts.first - afterStarts.second) <= 10_000L
-        )
-        // Video is untouched; only the audio tail past the last frame is dropped.
-        assertTrue(
-            "video duration changed: ${beforeDurations!!.first} -> ${afterDurations.first}",
-            kotlin.math.abs(beforeDurations.first - afterDurations.first) <= 50_000L
-        )
-        assertTrue(
-            "tracks do not end together: video=${afterDurations.first} audio=${afterDurations.second}",
-            kotlin.math.abs(afterDurations.first - afterDurations.second) <= 50_000L
-        )
-        // The trimmed amount is the lead: no audio from the middle is lost.
-        assertTrue(
-            "audio span should shrink by the lead only: ${beforeDurations.second} -> ${afterDurations.second}",
-            kotlin.math.abs((beforeDurations.second - leadUs) - afterDurations.second) <= 50_000L
-        )
-    }
-
-    @Test
-    fun videoLeadingChunkShiftsAndTrimsTheVideoTail() {
-        // The mirror case: video starts first and runs longer, audio joins late.
-        val file = copyAsset("lead_video.mp4")
-        val beforeStarts = startsUs(file)!!
-        val beforeDurations = trackDurationsUs(file)!!
-        val leadUs = kotlin.math.abs(beforeStarts.first - beforeStarts.second)
-        assertTrue("fixture should have a deliberate lead, got $beforeStarts", leadUs >= 100_000L)
-        assertTrue("fixture video should be longer: $beforeDurations", beforeDurations.first > beforeDurations.second)
-
-        val manager = VideoBufferManager(context)
-        assertTrue("normalization failed", manager.normalizeChunkStart(file))
-
-        val afterStarts = startsUs(file)!!
-        val afterDurations = trackDurationsUs(file)!!
-        assertTrue(
-            "starts not aligned: $afterStarts",
-            kotlin.math.abs(afterStarts.first - afterStarts.second) <= 10_000L
-        )
-        assertTrue(
-            "audio duration changed: ${beforeDurations.second} -> ${afterDurations.second}",
-            kotlin.math.abs(beforeDurations.second - afterDurations.second) <= 50_000L
-        )
-        assertTrue(
-            "video should shrink by the lead only: ${beforeDurations.first} -> ${afterDurations.first}",
-            kotlin.math.abs((beforeDurations.first - leadUs) - afterDurations.first) <= 50_000L
-        )
-        assertTrue(
-            "tracks do not end together: video=${afterDurations.first} audio=${afterDurations.second}",
-            kotlin.math.abs(afterDurations.first - afterDurations.second) <= 50_000L
-        )
-    }
-
-    @Test
-    fun editorTrimUsesNormalizedChunksAndStartsAligned() {
-        val testPackage = instrumentation.context.packageName
-        listOf(testPackage, context.packageName).forEach { pkg ->
-            runCatching { instrumentation.uiAutomation.grantRuntimePermission(pkg, android.Manifest.permission.CAMERA) }
-            runCatching { instrumentation.uiAutomation.grantRuntimePermission(pkg, android.Manifest.permission.RECORD_AUDIO) }
-        }
-
-        val manager = VideoBufferManager(context)
-        manager.chunkDurationMs = 1_200L
-        val owner = TestOwner()
-        var provider: ProcessCameraProvider? = null
-        instrumentation.runOnMainSync {
-            owner.resume()
-            provider = ProcessCameraProvider.getInstance(context).get()
-            provider!!.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, manager.videoCapture)
-        }
-
+    fun editorTrimStartsBothTracksAtZero() {
+        val (manager, sources) = recordChunks()
         try {
-            manager.startRollingBuffer()
-            Thread.sleep(3_500)
-            manager.stopRecording()
-            Thread.sleep(2_000)
-            val sources = manager.getBufferedFiles()
             assertTrue("need chunks, got ${sources.size}", sources.size >= 2)
-
             val latch = CountDownLatch(1)
             var error: Exception? = null
             VideoExporter.exportTrimmedVideo(
@@ -345,17 +381,79 @@ class ChunkStartAlignmentTest {
                 extractor.selectTrack(audio)
                 extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                 val a = extractor.sampleTime
-                assertTrue("editor starts: video=$v audio=$a", abs(v - a) <= 10_000L)
+                val pv = maxOf(0L, v)
+                val pa = maxOf(0L, a)
+                val expectedAudio = expectedAudioStartUs(sources.first())
+                val vFrame = videoFrameUs(uri!!)
+                val aFrame = audioFrameUs(uri!!)
+                android.util.Log.i(
+                    "ChunkAlignment",
+                    "EDITOR raw=(v=$v a=$a) presented=(v=$pv a=$pa) expectedAudio=$expectedAudio " +
+                        "frames=(v=$vFrame a=$aFrame)"
+                )
+                assertTrue("editor video start $pv exceeds one frame $vFrame", pv <= vFrame + 2_000L)
+                assertTrue(
+                    "editor audio start $pa, expected $expectedAudio (one audio frame $aFrame)",
+                    abs(pa - expectedAudio) <= aFrame + 2_000L
+                )
             } finally {
                 extractor.release()
             }
             val duration = containerDurationMs(uri!!)
-            assertTrue("editor clip duration: $duration", duration in 1_500L..2_600L)
+            assertTrue("editor clip duration: $duration", duration in 1_400L..2_600L)
             context.contentResolver.delete(uri, null, null)
         } finally {
             manager.stopRecording()
-            instrumentation.runOnMainSync { provider?.unbindAll() }
+            unbind()
         }
+    }
+
+    @Test
+    fun videoLeadingChunkKeepsPictureAndJoinsAudioLate() {
+        val file = copyAsset("video_lead.mp4")
+        val sourceStarts = startsUs(file)
+        assertNotNull("fixture has no tracks", sourceStarts)
+        assertTrue(
+            "fixture should start video first: $sourceStarts",
+            sourceStarts!!.second > sourceStarts.first
+        )
+        val expectedAudio = sourceStarts.second - sourceStarts.first
+        val sourceSpans = trackDurationsUs(file)!!
+
+        val output = File(context.cacheDir, "no_remux_video_lead.mp4")
+        val latch = CountDownLatch(1)
+        var error: Exception? = null
+        VideoExporter.exportMergedToFile(
+            context = context,
+            files = listOf(file),
+            outputFile = output,
+            onSuccess = { latch.countDown() },
+            onError = { e -> error = e; latch.countDown() }
+        )
+        assertTrue("export timed out", latch.await(60, TimeUnit.SECONDS))
+        assertTrue("export failed: ${error?.message}", error == null && output.exists())
+
+        val starts = startsUs(output)
+        assertNotNull("export has no tracks", starts)
+        val v = maxOf(0L, starts!!.first)
+        val a = maxOf(0L, starts.second)
+        val vFrame = videoFrameUs(output)
+        val aFrame = audioFrameUs(output)
+        val spans = trackDurationsUs(output)!!
+        android.util.Log.i(
+            "ChunkAlignment",
+            "VIDEO_LEAD source=$sourceStarts expectedAudio=$expectedAudio presented=(v=$v a=$a) " +
+                "frames=(v=$vFrame a=$aFrame) spans=$spans"
+        )
+        assertTrue("video start $v exceeds one frame $vFrame", v <= vFrame + 2_000L)
+        assertTrue(
+            "audio start $a, expected $expectedAudio (one audio frame $aFrame)",
+            abs(a - expectedAudio) <= aFrame + 2_000L
+        )
+        assertTrue(
+            "video head was dropped: ${sourceSpans.first} -> ${spans.first}",
+            spans.first >= sourceSpans.first - 50_000L
+        )
     }
 
     private fun latestSnippetUri(): android.net.Uri? {

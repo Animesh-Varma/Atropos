@@ -70,25 +70,24 @@ object VideoExporter {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val mediaItemsToExport = mutableListOf<EditedMediaItem>()
-                val retriever = MediaMetadataRetriever()
                 var currentGlobalTimeMs = 0L
 
                 // 1. Math Phase: Figure out which chunks need trimming based on the global slider
                 for (file in files) {
-                    retriever.setDataSource(file.absolutePath)
-                    val durationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                    val durationMs = durationStr?.toLongOrNull() ?: 0L
+                    val probe = probeChunk(file)
+                    val durationMs = probe?.durationMs ?: 0L
+                    // Trim only audio that precedes the first frame; when video
+                    // starts first there is nothing to drop and the audio joins late.
+                    val audioLeadMs = maxOf(0L, probe?.audioLeadMs ?: 0L)
 
                     val fileGlobalStart = currentGlobalTimeMs
                     val fileGlobalEnd = currentGlobalTimeMs + durationMs
 
-                    // Check if this chunk overlaps with our requested cut range
-                    if (trimEndMs > fileGlobalStart && trimStartMs < fileGlobalEnd) {
-
-                        // Convert global slider times to local file times
-                        val localStartMs = maxOf(0L, trimStartMs - fileGlobalStart)
-                        val localEndMs = minOf(durationMs, trimEndMs - fileGlobalStart)
-
+                    // Check if this chunk overlaps with our requested cut range. The
+                    // start also skips the audio CameraX anchored before the first frame.
+                    val localStartMs = maxOf(0L, trimStartMs - fileGlobalStart) + audioLeadMs
+                    val localEndMs = minOf(durationMs, trimEndMs - fileGlobalStart)
+                    if (trimEndMs > fileGlobalStart && trimStartMs < fileGlobalEnd && localEndMs > localStartMs) {
                         val clippingConfig = MediaItem.ClippingConfiguration.Builder()
                             .setStartPositionMs(localStartMs)
                             .setEndPositionMs(localEndMs)
@@ -105,7 +104,6 @@ object VideoExporter {
                     currentGlobalTimeMs += durationMs
                     if (currentGlobalTimeMs >= trimEndMs) break // Stop processing chunks if we passed the cut
                 }
-                retriever.release()
 
                 if (mediaItemsToExport.isEmpty()) {
                     withContext(Dispatchers.Main) { onError(Exception("No valid video data in the selected range.")) }
@@ -156,7 +154,7 @@ object VideoExporter {
                 Log.i(
                     TAG,
                     "Save All: merging ${export.plan.clips.size} chunks, planned ${export.plan.totalDurationMs}ms, " +
-                        "overlap ${export.plan.overlapRemovedMs}ms"
+                        "removed ${export.plan.overlapRemovedMs}ms (overlap + start trim)"
                 )
                 withContext(Dispatchers.Main) {
                     startExport(
@@ -229,21 +227,31 @@ object VideoExporter {
         startOffsetsMs: Map<String, Long> = emptyMap(),
         outputFile: File = newOutputFile(context, "Atropos_Merged")
     ): MergeExport? {
-        // Fail loudly if any chunk's duration cannot be read, rather than silently dropping it.
-        val chunks = files.map { file ->
-            val duration = durationMsOf(file)
-            if (duration == null || duration <= 0L) {
+        // Fail loudly if any chunk cannot be read, rather than silently dropping it.
+        val probes = files.map { file ->
+            val probe = probeChunk(file)
+            if (probe == null || probe.durationMs <= 0L) {
                 Log.w(TAG, "Save All: unreadable duration for ${file.name}")
                 return null
             }
-            ChunkMerge.Chunk(file, duration, startOffsetsMs[file.name])
+            file to probe
+        }
+        val chunks = probes.map { (file, probe) ->
+            ChunkMerge.Chunk(file, probe.durationMs, startOffsetsMs[file.name])
         }
         val plan = ChunkMerge.planFull(chunks) ?: run {
             Log.w(TAG, "Save All: plan rejected ${chunks.size} chunks (durations=${chunks.map { it.durationMs }})")
             return null
         }
-        val durationByFile = chunks.associate { it.file to it.durationMs }
-        val items = plan.clips.map { clip ->
+        // Start each clip where the later track starts, so the exported file opens
+        // on picture instead of the audio CameraX anchored ahead of it. A negative
+        // lead (video first) trims nothing: there is no audio head to drop.
+        val aligned = ChunkMerge.applyStartTrims(
+            plan,
+            probes.associate { (file, probe) -> file to maxOf(0L, probe.audioLeadMs) }
+        )
+        val durationByFile = probes.associate { (file, probe) -> file to probe.durationMs }
+        val items = aligned.clips.map { clip ->
             val sourceDuration = durationByFile[clip.file] ?: clip.endMs
             val builder = MediaItem.Builder().setUri(Uri.fromFile(clip.file))
             // Only clip when the plan actually removes something. Whole chunks stay
@@ -258,7 +266,7 @@ object VideoExporter {
             }
             EditedMediaItem.Builder(builder.build()).build()
         }
-        return MergeExport(items, plan, outputFile)
+        return MergeExport(items, aligned, outputFile)
     }
 
     private fun durationMsOf(file: File): Long? = try {

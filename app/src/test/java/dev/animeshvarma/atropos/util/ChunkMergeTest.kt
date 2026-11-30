@@ -115,4 +115,61 @@ class ChunkMergeTest {
         assertEquals(listOf(a, b), plan.clips.map { it.file })
         assertEquals(2000L, plan.totalDurationMs)
     }
+
+    @Test
+    fun `start trims shift each clip and shrink the planned total`() {
+        val a = file("a.mp4"); val b = file("b.mp4")
+        val plan = ChunkMerge.planFull(
+            listOf(
+                ChunkMerge.Chunk(a, 180_000L),
+                ChunkMerge.Chunk(b, 180_000L)
+            )
+        )!!
+        val trimmed = ChunkMerge.applyStartTrims(plan, mapOf(a to 190L, b to 225L))
+
+        assertEquals(190L, trimmed.clips[0].startMs)
+        assertEquals(180_000L, trimmed.clips[0].endMs)
+        assertEquals(225L, trimmed.clips[1].startMs)
+        assertEquals(180_000L, trimmed.clips[1].endMs)
+        assertEquals(180_000L - 190L, trimmed.clips[0].durationMs)
+        assertEquals(180_000L - 225L, trimmed.clips[1].durationMs)
+        assertEquals(359_585L, trimmed.totalDurationMs)
+        assertEquals(360_000L, trimmed.sourceTotalDurationMs)
+    }
+
+    @Test
+    fun `zero start trims leave the plan untouched`() {
+        val f = file("a.mp4")
+        val plan = ChunkMerge.planFull(listOf(ChunkMerge.Chunk(f, 1200L)))!!
+        val trimmed = ChunkMerge.applyStartTrims(plan, mapOf(f to 0L))
+        assertEquals(0L, trimmed.clips[0].startMs)
+        assertEquals(1200L, trimmed.totalDurationMs)
+    }
+
+    @Test
+    fun `a trim larger than the clip clamps to leave one millisecond`() {
+        val f = file("a.mp4")
+        val plan = ChunkMerge.planFull(listOf(ChunkMerge.Chunk(f, 1200L)))!!
+        val trimmed = ChunkMerge.applyStartTrims(plan, mapOf(f to 5_000L))
+        assertEquals(1199L, trimmed.clips[0].startMs)
+        assertEquals(1L, trimmed.totalDurationMs)
+    }
+
+    @Test
+    fun `start trims compose with capture-offset overlap removal`() {
+        val a = file("a.mp4"); val b = file("b.mp4")
+        val plan = ChunkMerge.planFull(
+            listOf(
+                ChunkMerge.Chunk(a, 1200L, startWallMs = 0L),
+                ChunkMerge.Chunk(b, 1200L, startWallMs = 1100L)
+            )
+        )!!
+        assertEquals(1100L, plan.clips[0].endMs) // 100ms overlap removed
+        val trimmed = ChunkMerge.applyStartTrims(plan, mapOf(a to 90L, b to 60L))
+        assertEquals(90L, trimmed.clips[0].startMs)
+        assertEquals(1100L, trimmed.clips[0].endMs)
+        assertEquals(60L, trimmed.clips[1].startMs)
+        assertEquals(1200L, trimmed.clips[1].endMs)
+        assertEquals(2_150L, trimmed.totalDurationMs)
+    }
 }
