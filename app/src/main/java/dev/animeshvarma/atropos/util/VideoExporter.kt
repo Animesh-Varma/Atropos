@@ -2,6 +2,8 @@ package dev.animeshvarma.atropos.util
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.os.SystemClock
 import android.net.Uri
@@ -260,12 +262,32 @@ object VideoExporter {
     }
 
     private fun durationMsOf(file: File): Long? = try {
-        val retriever = MediaMetadataRetriever()
+        // MediaMetadataRetriever can report a container duration shorter than the
+        // longest track (observed on a final partial chunk, audio 180ms longer).
+        // Take the maximum per-track duration so the plan covers every sample.
+        val extractor = MediaExtractor()
+        var maxDurationUs = 0L
         try {
-            retriever.setDataSource(file.absolutePath)
-            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+            extractor.setDataSource(file.absolutePath)
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                    maxDurationUs = maxOf(maxDurationUs, format.getLong(MediaFormat.KEY_DURATION))
+                }
+            }
         } finally {
-            retriever.release()
+            extractor.release()
+        }
+        if (maxDurationUs > 0L) {
+            maxDurationUs / 1000L
+        } else {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(file.absolutePath)
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+            } finally {
+                retriever.release()
+            }
         }
     } catch (e: Exception) {
         null

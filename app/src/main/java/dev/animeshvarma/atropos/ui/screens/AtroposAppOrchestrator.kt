@@ -323,67 +323,13 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel, isAudioAvailable: Boolea
         // LAYER 4: M3 Settings Dialogs
         // LAYER 4: M3 Settings Dialogs
         if (showCameraSettings) {
-            ScrollableSettingsDialog(
-                title = "Camera Settings",
-                icon = Icons.Default.Settings,
-                onDismiss = { showCameraSettings = false }
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Resolution (Applied when Idle)", style = MaterialTheme.typography.labelLarge)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf("HD", "FHD", "4K").forEach { res ->
-                                FilterChip(
-                                    selected = uiState.videoQuality == res,
-                                    enabled = resolutionOptionEnabled(uiState, res),
-                                    onClick = { viewModel.setVideoQuality(res) },
-                                    label = { Text(res) }
-                                )
-                            }
-                        }
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Frame Rate", style = MaterialTheme.typography.labelLarge)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            visibleFpsOptions(uiState).forEach { fps ->
-                                FilterChip(
-                                    selected = uiState.fps == fps,
-                                    enabled = fpsOptionEnabled(uiState, fps),
-                                    onClick = { viewModel.setFps(fps) },
-                                    label = { Text("${fps}fps") }
-                                )
-                            }
-                        }
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                "Optical Stabilization",
-                                style = MaterialTheme.typography.bodyLarge,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Switch(
-                                checked = uiState.isOisEnabled,
-                                enabled = uiState.cameraCapabilities.supportsOis,
-                                onCheckedChange = { viewModel.setOisEnabled(it) }
-                            )
-                        }
-                        if (!uiState.cameraCapabilities.supportsOis) {
-                            Text(
-                                "Not supported by this camera",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-            }
+            CameraSettingsDialog(
+                uiState = uiState,
+                onDismiss = { showCameraSettings = false },
+                onQuality = { viewModel.setVideoQuality(it) },
+                onFps = { viewModel.setFps(it) },
+                onOis = { viewModel.setOisEnabled(it) }
+            )
         }
 
         if (showImageSettings) {
@@ -483,6 +429,78 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel, isAudioAvailable: Boolea
             hostState = snackbarHostState,
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 96.dp)
         )
+    }
+}
+
+/** Camera settings dialog, extracted so its enabled/selected states are testable. */
+@Composable
+internal fun CameraSettingsDialog(
+    uiState: AtroposUiState,
+    onDismiss: () -> Unit,
+    onQuality: (String) -> Unit,
+    onFps: (Int) -> Unit,
+    onOis: (Boolean) -> Unit
+) {
+    ScrollableSettingsDialog(
+        title = "Camera Settings",
+        icon = Icons.Default.Settings,
+        onDismiss = onDismiss
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Resolution (Applied when Idle)", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("HD", "FHD", "4K").forEach { res ->
+                        FilterChip(
+                            selected = uiState.videoQuality == res,
+                            enabled = resolutionOptionEnabled(uiState, res),
+                            onClick = { onQuality(res) },
+                            label = { Text(res) }
+                        )
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Frame Rate", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    visibleFpsOptions(uiState).forEach { fps ->
+                        FilterChip(
+                            selected = uiState.fps == fps,
+                            enabled = fpsOptionEnabled(uiState, fps),
+                            onClick = { onFps(fps) },
+                            label = { Text("${fps}fps") }
+                        )
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "Optical Stabilization",
+                        style = MaterialTheme.typography.bodyLarge,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = uiState.isOisEnabled,
+                        enabled = uiState.cameraCapabilities.supportsOis,
+                        onCheckedChange = onOis
+                    )
+                }
+                if (!uiState.cameraCapabilities.supportsOis) {
+                    Text(
+                        "Not supported by this camera",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
     }
 }
 
