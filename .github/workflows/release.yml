@@ -77,15 +77,19 @@ jobs:
           done
           keystore="${RUNNER_TEMP}/release.keystore"
           printf '%s' "${KEYSTORE_BASE64}" | base64 -d > "$keystore"
+          # Only the non-secret location and alias go into the shared environment.
+          # The passwords are passed to the build step alone, so they never reach
+          # later steps such as the third-party release action.
           {
             echo "KEYSTORE_PATH=$keystore"
             echo "KEY_ALIAS=${KEY_ALIAS}"
-            echo "STORE_PASSWORD=${STORE_PASSWORD}"
-            echo "KEY_PASSWORD=${KEY_PASSWORD}"
           } >> "$GITHUB_ENV"
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
       - name: Build release APK
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew --no-daemon assembleRelease
 
       - name: Collect APK and checksum

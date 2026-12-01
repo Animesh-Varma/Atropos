@@ -134,7 +134,7 @@ bash scripts/release-version-test.sh
 There is **no signed release yet**, and no `v1.0.0` tag exists. The CI jobs (build, unit tests,
 emulator instrumentation) run green on GitHub Actions; the release tag workflow has not been
 executed. Version fields on `dev` fall back to
-`0.0.3` / `3` for local builds; the release workflow derives them from a tag. Signing needs four
+`1.0.0-dev1` / `10051` for local dev builds; the release workflow derives both from a tag. Signing needs four
 repository secrets (`KEYSTORE_BASE64`, `KEY_ALIAS`, `STORE_PASSWORD`, `KEY_PASSWORD`). Without them the
 workflow builds `app-release-unsigned.apk`, attaches it, and states in the notes that it is unsigned.
 No keystore or password is stored in this repository, and no signature is faked.
@@ -172,7 +172,7 @@ F-Droid, or IzzyOnDroid listing.
   GitHub Actions; the tag-driven release job, artifact upload, and release publication are
   unexercised until a tag exists.
 - **No v1.0.0 tag, no keystore, no signed release.** The release path is unsigned until signing secrets are set.
-- **Barebones UI.** The interface is still minimal and has no app icon or finished visual polish.
+- **Barebones UI.** The interface is functional but unfinished: the launcher icon is done, the in-app screens have had no visual polish pass.
 - **Hardcoded buffer.** The 6-minute editing window and 9-minute internal buffer are fixed; there is no
   setting to change chunk size, buffer length, or storage limits.
 - **No store distribution.** Nothing is available on Play Store, F-Droid, or IzzyOnDroid.

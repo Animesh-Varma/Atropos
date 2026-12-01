@@ -7,7 +7,7 @@ WHAT IT DOES
 - Continuous rolling buffer with automatic chunk rotation
 - Built-in editor: scrub the buffer, cut a clip, save it
 - Save All: merge the whole buffer into one file
-- Eco-Mode: the preview unbinds after a minute of inactivity, so the screen goes truly black while recording continues
+- Eco-Mode: after a minute of inactivity the preview is covered by a black overlay, so an OLED screen draws almost nothing while recording continues
 
 BUILT AROUND THE DEVICE
 

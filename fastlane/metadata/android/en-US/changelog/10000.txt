@@ -6,4 +6,4 @@ v1.0.0
 - Permission onboarding: explanation, denial recovery, re-check on return, silent video without a microphone
 - Save All merges the whole buffer into one file and aligns audio and video at export
 - Capture gap at chunk rotation reduced from ~7.8s to ~1.2s
-- Release pipeline with signed builds and checksums
+- Release pipeline with checksums and an unsigned artifact until signing secrets are configured
