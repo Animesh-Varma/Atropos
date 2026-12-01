@@ -39,6 +39,9 @@ jobs:
       - name: Version script tests
         run: bash scripts/release-version-test.sh
 
+      - name: Check the version schema
+        run: bash scripts/check-version.sh .
+
       - name: Build debug APK and run unit tests
         run: ./gradlew --no-daemon assembleDebug testDebugUnitTest
 
