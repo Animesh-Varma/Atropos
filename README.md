@@ -213,7 +213,7 @@ tests and emulators only.
 
 | Device | Android | Checked | Build |
 |---|---|---|---|
-| Pixel 9 | 16 | preview renders; HDR clamps to 30fps with 60fps disabled and the clamp announced; permission denial, route to settings, and return without relaunch | current |
+| Pixel 9 | 16 | preview renders; HDR clamps to 30fps with 60fps disabled; permission denial, route to settings, and return without relaunch | current |
 | Pixel 9 | 16 | Save All over a full 3-chunk buffer: one file, 502.4s, 15,059 frames, zero decode errors | **before** export-time clipping |
 | Realme 7 | 12 | landscape settings and scrolling; recording on API 31; chunk starts aligned (video 0.000) | current |
 | Realme 7 | 12 | chunk rotation gap 1.2s and 0.85s across two rotations, max main-thread stall 269ms | current |
@@ -223,6 +223,7 @@ Two limits worth stating plainly:
 - **Save All's merged output was last measured on the Pixel before the alignment moved to
   export-time clipping.** The merge path has changed since; it is covered by emulator runs and
   instrumentation, not by a fresh hardware measurement.
+- **The one-time HDR clamp notice** is covered by tests; no screenshot of it was captured on hardware.
 - **Capability-rich combinations** (4K with 60fps and 10-bit HDR) are not exposed by any device in
   the test set, so they are test- and emulator-verified only.
 
