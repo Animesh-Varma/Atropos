@@ -208,10 +208,22 @@ GPL v3. See [LICENSE](LICENSE).
 
 ## Verified on hardware
 
-| Device | Android | What was checked |
-|---|---|---|
-| Pixel 9 | 16 | preview, HDR clamp (60fps disabled, 30fps selected), permission denial and return, Save All over 3 chunks (502.4s, 15,059 frames), export-time alignment inside one frame |
-| Realme 7 | 12 | landscape settings and scrolling, recording on API 31, chunk rotation gap ~1.2s, Save All end alignment |
+What was actually run, on which build, and what it proved. Anything not listed here is covered by
+tests and emulators only.
 
-Capability-rich combinations that no available device exposes (4K with 60fps and 10-bit HDR) are
-covered by tests and emulator runs only.
+| Device | Android | Checked | Build |
+|---|---|---|---|
+| Pixel 9 | 16 | preview renders; HDR clamps to 30fps with 60fps disabled and the clamp announced; permission denial, route to settings, and return without relaunch | current |
+| Pixel 9 | 16 | Save All over a full 3-chunk buffer: one file, 502.4s, 15,059 frames, zero decode errors | **before** export-time clipping |
+| Realme 7 | 12 | landscape settings and scrolling; recording on API 31; chunk starts aligned (video 0.000) | current |
+| Realme 7 | 12 | chunk rotation gap 1.2s and 0.85s across two rotations, max main-thread stall 269ms | current |
+
+Two limits worth stating plainly:
+
+- **Save All's merged output was last measured on the Pixel before the alignment moved to
+  export-time clipping.** The merge path has changed since; it is covered by emulator runs and
+  instrumentation, not by a fresh hardware measurement.
+- **Capability-rich combinations** (4K with 60fps and 10-bit HDR) are not exposed by any device in
+  the test set, so they are test- and emulator-verified only.
+
+
