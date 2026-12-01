@@ -27,6 +27,14 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # Robolectric fetches its android-all jar at test runtime into ~/.m2, which the
+      # Gradle cache does not cover. Cache it so a cold runner skips the download.
+      - name: Cache Robolectric runtime
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ runner.os }}-4.14.1-sdk33
+
       # The ubuntu runner ships the Android SDK; android-actions/setup-android@v3
       # fails on it ("Failed to find package 'tools'"), so use the preinstalled one.
       - name: Accept SDK licenses and install platform

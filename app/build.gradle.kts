@@ -1,6 +1,19 @@
+import org.gradle.api.tasks.testing.Test
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// Robolectric downloads its android-all jar at test runtime, from Maven Central by
+// default. That is outside Gradle's repository config, so it still hits repo1's
+// HTTP 429 rate limit. Point it at the same Google mirror Gradle uses.
+tasks.withType<Test>().configureEach {
+    systemProperty(
+        "robolectric.dependency.repo.url",
+        "https://maven-central.storage-download.googleapis.com/maven2/"
+    )
+    systemProperty("robolectric.dependency.repo.id", "google-mirror")
 }
 
 // Version is derived from the release tag (VERSION_NAME/VERSION_CODE set by CI).
