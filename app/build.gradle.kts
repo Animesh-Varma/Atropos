@@ -25,11 +25,13 @@ if (envVersionName != null) {
 
 // Signing hook: only when all four signing values are present. Partial secrets
 // fail loudly; absent secrets produce an unsigned artifact (never a fake signature).
-val keystorePath = System.getenv("KEYSTORE_PATH")?.trim().orEmpty()
-val keyAlias = System.getenv("KEY_ALIAS")?.trim().orEmpty()
-val storePassword = System.getenv("STORE_PASSWORD").orEmpty()
-val keyPassword = System.getenv("KEY_PASSWORD").orEmpty()
-val signingValues = listOf(keystorePath, keyAlias, storePassword, keyPassword)
+// Prefixed env* so the lambda below cannot resolve these names back to the
+// SigningConfig properties they are being assigned to (that was a self-assignment bug).
+val envKeystorePath = System.getenv("KEYSTORE_PATH")?.trim().orEmpty()
+val envKeyAlias = System.getenv("KEY_ALIAS")?.trim().orEmpty()
+val envStorePassword = System.getenv("STORE_PASSWORD").orEmpty()
+val envKeyPassword = System.getenv("KEY_PASSWORD").orEmpty()
+val signingValues = listOf(envKeystorePath, envKeyAlias, envStorePassword, envKeyPassword)
 val presentSigningValues = signingValues.count { it.isNotEmpty() }
 if (presentSigningValues != 0 && presentSigningValues != signingValues.size) {
     throw GradleException(
@@ -52,9 +54,12 @@ android {
         // Dev Schema: Tens place >= 5 designates alpha/dev builds.
         // Note: Dev builds use the last production base to ensure incremental ordering.
         // Example: 451 = 400 (prior minor base for v0.4.x) + 50 (dev offset) + 1 (build).
-        // Defaults for local debug builds; CI overrides both from the release tag.
-        versionCode = envVersionCode ?: 3
-        versionName = envVersionName ?: "0.0.3"
+        // Dev schema: production base + 50 + build number, so dev builds sort above the
+        // release they precede and below the next one. v1.0.0 development starts at 10051.
+        // Example: 10051 = 10000 (v1.0.0 base) + 50 (dev offset) + 1 (build).
+        // Release builds override both from the tag; dev builds use these defaults.
+        versionCode = envVersionCode ?: 10051
+        versionName = envVersionName ?: "1.0.0-dev1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -63,10 +68,10 @@ android {
     signingConfigs {
         if (canSignRelease) {
             create("release") {
-                storeFile = file(keystorePath)
-                storePassword = storePassword
-                keyAlias = keyAlias
-                keyPassword = keyPassword
+                storeFile = file(envKeystorePath)
+                storePassword = envStorePassword
+                keyAlias = envKeyAlias
+                keyPassword = envKeyPassword
             }
         }
     }
