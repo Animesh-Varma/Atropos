@@ -1,0 +1,24 @@
+Atropos records continuously into a rolling buffer and keeps the last few minutes. When something happens, stop, cut the clip you want, and save it. You never miss a moment, and you never fill your phone with hours of footage you will not use.
+
+The buffer is 9 minutes internally, split into 3-minute chunks. The editor shows a 6-minute window, so trimming and cutting stays smooth even while the oldest chunk is being replaced.
+
+WHAT IT DOES
+
+- Continuous rolling buffer with automatic chunk rotation
+- Built-in editor: scrub the buffer, cut a clip, save it
+- Save All: merge the whole buffer into one file
+- Eco-Mode: the preview unbinds after a minute of inactivity, so the screen goes truly black while recording continues
+
+BUILT AROUND THE DEVICE
+
+Resolution, frame rate, 10-bit HDR and stabilisation are enabled only when the camera reports that the device supports them. Combinations that do not work together (for example 4K with 60fps and 10-bit HDR) are disabled or clamped instead of failing mid-recording.
+
+Battery and storage are treated as real constraints: video is recorded in fixed chunks, the oldest is deleted first, and the app tells you what it is doing rather than silently dropping footage.
+
+NO NETWORK, NO TELEMETRY
+
+Everything stays on the device. There is no account, no analytics, no tracking, and the app does not request internet permission.
+
+OPEN SOURCE
+
+GPL v3. Source, issues and the roadmap are on GitHub.
