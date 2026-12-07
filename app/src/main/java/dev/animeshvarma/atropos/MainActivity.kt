@@ -19,6 +19,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import androidx.lifecycle.ViewModelProvider
 import dev.animeshvarma.atropos.permission.PermissionSnapshot
 import dev.animeshvarma.atropos.permission.PermissionStatus
@@ -57,7 +58,10 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         viewModel = ViewModelProvider(this)[AtroposViewModel::class.java]
-        hasRequestedPermissions = savedInstanceState?.getBoolean(KEY_REQUESTED) ?: false
+        // Persisted, not just saved-instance-state: the denied screen (and its
+        // Open settings route) must survive a cold start, not only a rotation.
+        hasRequestedPermissions = getSharedPreferences(PERMISSION_PREFS, MODE_PRIVATE)
+            .getBoolean(KEY_REQUESTED, false)
         permissionSnapshot = readPermissions()
 
         setContent {
@@ -69,8 +73,7 @@ class MainActivity : ComponentActivity() {
                     val status = resolvePermissionStatus(permissionSnapshot)
                     when (status) {
                         PermissionStatus.ONBOARDING -> PermissionOnboardingScreen(
-                            onContinue = { requestPermissions() },
-                            onOpenSettings = { openAppSettings() }
+                            onContinue = { requestPermissions() }
                         )
 
                         PermissionStatus.CAMERA_DENIED -> PermissionDeniedScreen(
@@ -97,13 +100,11 @@ class MainActivity : ComponentActivity() {
         permissionSnapshot = readPermissions()
     }
 
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        outState.putBoolean(KEY_REQUESTED, hasRequestedPermissions)
-    }
-
     private fun requestPermissions() {
         hasRequestedPermissions = true
+        getSharedPreferences(PERMISSION_PREFS, MODE_PRIVATE).edit {
+            putBoolean(KEY_REQUESTED, true)
+        }
         permissionLauncher.launch(permissions)
     }
 
@@ -132,6 +133,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private companion object {
+        const val PERMISSION_PREFS = "permission_state"
         const val KEY_REQUESTED = "has_requested_permissions"
     }
 }

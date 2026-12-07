@@ -1,24 +1,30 @@
 package dev.animeshvarma.atropos.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -31,12 +37,11 @@ import dev.animeshvarma.atropos.permission.PermissionSnapshot
 /** First-run explanation shown before the system permission dialog. */
 @Composable
 fun PermissionOnboardingScreen(
-    onContinue: () -> Unit,
-    onOpenSettings: () -> Unit
+    onContinue: () -> Unit
 ) {
     PermissionScaffold(
         title = "Before you record",
-        subtitle = "Atropos needs two permissions. Here is exactly why."
+        subtitle = "Atropos needs two permissions. Here is what each one is for."
     ) {
         PermissionRow(
             icon = Icons.Default.CameraAlt,
@@ -51,11 +56,6 @@ fun PermissionOnboardingScreen(
         Spacer(modifier = Modifier.height(8.dp))
         Button(onClick = onContinue, modifier = Modifier.fillMaxWidth()) {
             Text("Continue")
-        }
-        OutlinedButton(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
-            Icon(Icons.Default.Settings, contentDescription = null)
-            Spacer(modifier = Modifier.padding(start = 8.dp))
-            Text("Open settings")
         }
     }
 }
@@ -75,7 +75,7 @@ fun PermissionDeniedScreen(
         PermissionRow(
             icon = Icons.Default.CameraAlt,
             title = "Camera — not allowed",
-            body = "Grant camera access in system settings, then return here. The app re-checks automatically."
+            body = "Grant camera access in system settings. Atropos re-checks when you return."
         )
         PermissionRow(
             icon = if (snapshot.audioGranted) Icons.Default.Mic else Icons.Default.MicOff,
@@ -83,18 +83,24 @@ fun PermissionDeniedScreen(
             body = if (snapshot.audioGranted) {
                 "Recordings will include sound."
             } else {
-                "Optional. Once camera access is allowed you can still record, but the video will be silent."
+                "Optional. You can still record, but the video will be silent."
             }
         )
         Spacer(modifier = Modifier.height(8.dp))
-        Button(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
-            Icon(Icons.Default.Settings, contentDescription = null)
-            Spacer(modifier = Modifier.padding(start = 8.dp))
-            Text("Open system settings")
-        }
-        if (canAskAgain) {
-            OutlinedButton(onClick = onTryAgain, modifier = Modifier.fillMaxWidth()) {
-                Text("Ask again")
+        Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
+            Button(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.Settings, contentDescription = null)
+                Spacer(modifier = Modifier.padding(start = 8.dp))
+                Text("Open system settings")
+            }
+            if (canAskAgain) {
+                OutlinedButton(
+                    onClick = onTryAgain,
+                    modifier = Modifier.fillMaxWidth(),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+                ) {
+                    Text("Ask again")
+                }
             }
         }
     }
@@ -106,16 +112,26 @@ private fun PermissionScaffold(
     subtitle: String,
     content: @Composable () -> Unit
 ) {
-    Column(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
+            .safeDrawingPadding()
             .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
+        contentAlignment = Alignment.Center
     ) {
-        Card(modifier = Modifier.widthIn(max = 520.dp)) {
+        // Match the settings dialog exactly: same shape, same tonal surface.
+        // The inner column scrolls so large font scales cannot clip the actions.
+        Surface(
+            modifier = Modifier
+                .widthIn(max = 520.dp)
+                .heightIn(max = maxHeight),
+            shape = MaterialTheme.shapes.extraLarge,
+            tonalElevation = 6.dp
+        ) {
             Column(
-                modifier = Modifier.padding(24.dp),
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(24.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
