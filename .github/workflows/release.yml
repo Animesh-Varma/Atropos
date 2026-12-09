@@ -1,12 +1,18 @@
-name: Release
+name: Release (manual)
 
+# Manual only. Tagging must not publish anything: the signed APK is built and
+# uploaded by hand. This workflow exists to reproduce a release build and its
+# checksum on a clean runner when needed.
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag, e.g. v1.0.0'
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release:
@@ -33,16 +39,18 @@ jobs:
 
       - name: Derive and validate version from tag
         id: version
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          eval "$(bash scripts/release-version.sh "${GITHUB_REF_NAME}")"
+          eval "$(bash scripts/release-version.sh "${RELEASE_TAG}")"
           # Hard failure if anything overrides a different version than the tag.
-          if [[ "v${VERSION_NAME}" != "${GITHUB_REF_NAME}" ]]; then
-            echo "error: tag ${GITHUB_REF_NAME} disagrees with version ${VERSION_NAME}" >&2
+          if [[ "v${VERSION_NAME}" != "${RELEASE_TAG}" ]]; then
+            echo "error: tag ${RELEASE_TAG} disagrees with version ${VERSION_NAME}" >&2
             exit 1
           fi
           if [[ -n "${EXPECTED_VERSION_NAME:-}" && "${EXPECTED_VERSION_NAME}" != "${VERSION_NAME}" ]]; then
-            echo "error: EXPECTED_VERSION_NAME ${EXPECTED_VERSION_NAME} disagrees with tag ${GITHUB_REF_NAME}" >&2
+            echo "error: EXPECTED_VERSION_NAME ${EXPECTED_VERSION_NAME} disagrees with tag ${RELEASE_TAG}" >&2
             exit 1
           fi
           echo "VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
@@ -79,7 +87,7 @@ jobs:
           printf '%s' "${KEYSTORE_BASE64}" | base64 -d > "$keystore"
           # Only the non-secret location and alias go into the shared environment.
           # The passwords are passed to the build step alone, so they never reach
-          # later steps such as the third-party release action.
+          # later steps.
           {
             echo "KEYSTORE_PATH=$keystore"
             echo "KEY_ALIAS=${KEY_ALIAS}"
@@ -106,17 +114,13 @@ jobs:
           echo "apk=Atropos-v${VERSION_NAME}.apk" >> "$GITHUB_OUTPUT"
 
       - name: Generate release notes from template
-        run: bash scripts/release-notes.sh "${GITHUB_REF_NAME}" "${{ steps.signing.outputs.signed }}" RELEASE_NOTES.md
+        run: bash scripts/release-notes.sh "${{ inputs.tag }}" "${{ steps.signing.outputs.signed }}" RELEASE_NOTES.md
 
-      - name: Publish GitHub pre-release
-        uses: softprops/action-gh-release@v2
+      - name: Upload APK, checksum and notes
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ github.ref_name }}
-          name: Atropos ${{ steps.version.outputs.name }}
-          body_path: RELEASE_NOTES.md
-          files: |
+          name: atropos-release-${{ env.VERSION_NAME }}
+          path: |
             Atropos-v${{ env.VERSION_NAME }}.apk
             SHA256SUMS
-          # Android has no store distribution yet; every release stays a pre-release.
-          prerelease: true
-          draft: false
+            RELEASE_NOTES.md
