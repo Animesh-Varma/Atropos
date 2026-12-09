@@ -1,19 +1,10 @@
 # ATROPOS
 **Open-source continuous rolling-buffer camera for Android**
 
-> [!NOTE]  
-> **v1.0.0**
-> 
-> Atropos is now at its first stable release. The rolling-buffer pipeline, editor, and Save All are working, and signed release APKs are published on GitHub. Please review the [Known Issues](#known-issues) before use.
->
-> **Development Lifecycle:** Development follows a standard Gitflow workflow. Features land on the `dev` branch and merge into `master`.
-
 [![Version](https://img.shields.io/badge/Version-v1.0.0-blue?style=flat-square&logo=android)](https://github.com/Animesh-Varma/Atropos/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-green.svg?style=flat-square)](https://github.com/Animesh-Varma/Atropos/blob/master/LICENSE)
 
-In Greek mythology, Atropos is the Fate who cuts the thread of time!
-
-Atropos is a continuous recording app designed to act like a personal dashcam for everyday use. Once started, it records video continuously, saving it into a rolling buffer. When the buffer is full, the oldest footage is seamlessly overwritten by the newest! You never miss a moment, and you never fill up your phone's storage with gigabytes of dead footage! 
+Atropos is a continuous recording app designed to act like a personal dashcam for everyday use. Once started, it records video continuously, saving it into a rolling buffer. When the buffer is full, the oldest footage is seamlessly overwritten by the newest! You never miss a moment, and you never fill up your phone's storage with gigabytes of dead footage!
 
 When something interesting happens, simply stop the recording, cut your desired clip from the buffer, and save it!
 
@@ -21,7 +12,7 @@ When something interesting happens, simply stop the recording, cut your desired 
 
 ## Downloads
 
-*Note: Atropos is not yet available on any distribution stores (Google Play, F-Droid, IzzyOnDroid). Signed release APKs are available via GitHub Releases.*
+*Note: Atropos is not yet available on any distribution stores (Google Play, F-Droid, IzzyOnDroid). Signed release APKs are available via GitHub Releases. We are working on an IzzyOnDroid release.*
 
 <div align="left">
   <a href="https://github.com/Animesh-Varma/Atropos/releases">
@@ -42,6 +33,7 @@ When something interesting happens, simply stop the recording, cut your desired 
   <a href="#roadmap">Roadmap</a> •
   <a href="#technical-stack">Tech Stack</a> •
   <a href="#build-instructions">Build</a> •
+  <a href="#contributors">Contributors</a> •
   <a href="#contact">Contact</a>
 </p>
 
@@ -134,6 +126,12 @@ git clone https://github.com/Animesh-Varma/Atropos.git
 cd Atropos
 ./gradlew assembleDebug
 ```
+
+---
+
+## Contributors
+
+Special thanks to [@sprocket-null](https://github.com/sprocket-null) for stepping in and helping finalize the `v1.0.0` release! Without his contributions, Atropos might have been stuck at a `v0.0.3` PoC forever.
 
 ---
 
