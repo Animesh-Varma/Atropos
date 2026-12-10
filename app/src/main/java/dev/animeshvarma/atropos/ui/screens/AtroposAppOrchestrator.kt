@@ -457,7 +457,7 @@ internal fun CameraSettingsDialog(
                     listOf("HD", "FHD", "4K").forEach { res ->
                         FilterChip(
                             selected = uiState.videoQuality == res,
-                            enabled = resolutionOptionEnabled(uiState, res),
+                            enabled = uiState.currentMode == AppMode.IDLE && resolutionOptionEnabled(uiState, res),
                             onClick = { onQuality(res) },
                             label = { Text(res) }
                         )
@@ -471,7 +471,7 @@ internal fun CameraSettingsDialog(
                     visibleFpsOptions(uiState).forEach { fps ->
                         FilterChip(
                             selected = uiState.fps == fps,
-                            enabled = fpsOptionEnabled(uiState, fps),
+                            enabled = uiState.currentMode == AppMode.IDLE && fpsOptionEnabled(uiState, fps),
                             onClick = { onFps(fps) },
                             label = { Text("${fps}fps") }
                         )
@@ -492,7 +492,7 @@ internal fun CameraSettingsDialog(
                     )
                     Switch(
                         checked = uiState.isOisEnabled,
-                        enabled = uiState.cameraCapabilities.supportsOis,
+                        enabled = uiState.currentMode == AppMode.IDLE && uiState.cameraCapabilities.supportsOis,
                         onCheckedChange = onOis
                     )
                 }

@@ -21,6 +21,7 @@ tasks.withType<Test>().configureEach {
 val envVersionName: String? = System.getenv("VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() }
 val envVersionCode: Int? = System.getenv("VERSION_CODE")?.trim()?.takeIf { it.isNotEmpty() }?.toIntOrNull()
 val gitRefName: String? = System.getenv("GITHUB_REF_NAME")
+val gitRefType: String? = System.getenv("GITHUB_REF_TYPE")
 
 if (envVersionName != null) {
     val parts = envVersionName.split(".")
@@ -34,8 +35,9 @@ if (envVersionName != null) {
     if (envVersionCode != expectedCode) {
         throw GradleException("VERSION_CODE $envVersionCode does not match VERSION_NAME $envVersionName (expected $expectedCode)")
     }
-    // GITHUB_REF_NAME is the branch on workflow_dispatch; only a tag ref must agree.
-    if (gitRefName != null && gitRefName.startsWith("v") && gitRefName != "v$envVersionName") {
+    // GITHUB_REF_TYPE is "tag" only for tag refs; a dispatch branch named
+    // "v..." is still a branch and must not be compared to the version.
+    if (gitRefType == "tag" && gitRefName != null && gitRefName != "v$envVersionName") {
         throw GradleException("Tag '$gitRefName' disagrees with VERSION_NAME '$envVersionName'")
     }
 }
