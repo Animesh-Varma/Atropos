@@ -293,11 +293,16 @@ class VideoBufferManager(private val context: Context) {
 
                 try {
                     if (!event.hasError() || event.error == VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA) {
-                        if (chunkFile.exists() && chunkFile.length() > 0) manageQueue(chunkFile)
-                        else chunkFile.delete()
+                        if (chunkFile.exists() && chunkFile.length() > 0) {
+                            manageQueue(chunkFile)
+                        } else {
+                            chunkFile.delete()
+                            chunkStartWallMs.remove(chunkFile.name)
+                        }
                     } else {
                         Log.e(TAG, "Chunk Error: ${event.error}")
                         if (chunkFile.exists()) chunkFile.delete()
+                        chunkStartWallMs.remove(chunkFile.name)
                     }
 
                     // Runs after the chunk is queued, so a snapshot sees every finalized chunk.

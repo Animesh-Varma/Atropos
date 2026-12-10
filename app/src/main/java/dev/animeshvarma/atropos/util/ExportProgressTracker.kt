@@ -24,7 +24,7 @@ internal class ExportProgressTracker(
 
     fun start(nowMs: Long) {
         startedMs = nowMs
-        lastSizeBytes = -1L
+        lastSizeBytes = 0L
         lastGrowthMs = nowMs
     }
 

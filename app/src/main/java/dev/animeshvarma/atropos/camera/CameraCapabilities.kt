@@ -128,19 +128,25 @@ data class CameraCapabilities(
         val cap = maxFpsByQuality[qualityLabel]
         if (cap != null && cap + FPS_EPSILON < fps.toFloat()) return null
 
-        val chosen = supportedFpsRanges.firstOrNull { it.lower == fps && it.upper == fps }
-            ?: supportedFpsRanges
+        val ceiling = if (hdr10Bit) {
+            val hdrCeiling = hdrFpsCeilingFor(qualityLabel)
+            if (fps > hdrCeiling) return null
+            hdrCeiling
+        } else null
+        // Filter ranges by the HDR ceiling before ranking, so a wider rejected
+        // range cannot beat a narrower valid one.
+        val ranges = if (ceiling != null) {
+            supportedFpsRanges.filter { it.upper <= ceiling }
+        } else {
+            supportedFpsRanges
+        }
+
+        val chosen = ranges.firstOrNull { it.lower == fps && it.upper == fps }
+            ?: ranges
                 .filter { it.lower <= fps && fps <= it.upper }
                 .minWithOrNull(compareBy({ it.upper - it.lower }, { -it.lower }))
             ?: return null
 
-        if (hdr10Bit) {
-            // 10-bit HDR is capped (vendor HAL: "FPS RANGE: LargerThan 30, Hlg10" unsupported).
-            val ceiling = hdrFpsCeilingFor(qualityLabel)
-            if (fps > ceiling) return null
-            // Don't request a range whose upper bound exceeds the HDR ceiling.
-            if (chosen.upper > ceiling) return null
-        }
         return chosen
     }
 

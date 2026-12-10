@@ -86,7 +86,7 @@ class VideoBufferManagerTest {
         val prevCapture = mgr.videoCapture
         val applied = mgr.updateHardwareConfig("4K", is10BitHdr = false)
         assertTrue(applied)
-        assertTrue(prevRecorder !== mgr.recorder || prevCapture !== mgr.videoCapture)
+        assertTrue(prevRecorder !== mgr.recorder && prevCapture !== mgr.videoCapture)
     }
 
     @Test

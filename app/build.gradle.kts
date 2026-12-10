@@ -28,10 +28,14 @@ if (envVersionName != null) {
         throw GradleException("VERSION_NAME '$envVersionName' is not <major>.<minor>.<patch>")
     }
     val expectedCode = parts[0].toInt() * 10000 + parts[1].toInt() * 100 + parts[2].toInt()
-    if (envVersionCode != null && envVersionCode != expectedCode) {
+    if (envVersionCode == null) {
+        throw GradleException("VERSION_CODE is required when VERSION_NAME is set (expected $expectedCode)")
+    }
+    if (envVersionCode != expectedCode) {
         throw GradleException("VERSION_CODE $envVersionCode does not match VERSION_NAME $envVersionName (expected $expectedCode)")
     }
-    if (gitRefName != null && gitRefName != "v$envVersionName") {
+    // GITHUB_REF_NAME is the branch on workflow_dispatch; only a tag ref must agree.
+    if (gitRefName != null && gitRefName.startsWith("v") && gitRefName != "v$envVersionName") {
         throw GradleException("Tag '$gitRefName' disagrees with VERSION_NAME '$envVersionName'")
     }
 }

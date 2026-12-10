@@ -15,7 +15,8 @@ Android release. {{DATE}}.
 {{SIGNING_NOTE}}
 
 Atropos records continuously in a rolling buffer, so a fresh install starts with an
-empty buffer. Record for at least one chunk before using Save All or the editor.
+empty buffer. Record something before using Save All or the editor; you do not
+need to fill a whole chunk first.
 
 ## Full changelog
 

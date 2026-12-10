@@ -63,7 +63,7 @@ This "virtual cropping" ensures that even when the background engine is aggressi
 Atropos utilizes `media3-transformer` for lossless, rapid multi-chunk stitching. When you select a specific cut in the Editor, the app seamlessly stitches the underlying 3-minute chunks together and trims them down to your exact bounds before exporting to your Gallery. Save All runs the whole buffer through the same pipeline.
 
 ### **Audio and Video**
-CameraX starts the audio track slightly before the first video frame, so a chunk can begin out of step. Exports trim each chunk at the later of the two streams to line them up without re-encoding at capture time.
+CameraX starts the audio track slightly before the first video frame, so a chunk can begin out of step. Exports remove audio that precedes the first video frame and keep the rest; when video starts first, the video-leading head is kept.
 
 ---
 

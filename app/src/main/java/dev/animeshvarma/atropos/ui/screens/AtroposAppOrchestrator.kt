@@ -390,7 +390,11 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel, isAudioAvailable: Boolea
                                 // Keep the raw chunks and resume recording; surface the failure visibly.
                                 Log.w("AtroposSaveAll", "Save All failed: ${e.javaClass.simpleName}: ${e.message}", e)
                                 viewModel.saveAllFailed(e)
-                                bufferManager.startRollingBuffer()
+                                // Do not restart a session the user stopped during the export.
+                                val mode = viewModel.uiState.value.currentMode
+                                if (mode == AppMode.RECORDING_AWAKE || mode == AppMode.RECORDING_ASLEEP) {
+                                    bufferManager.startRollingBuffer()
+                                }
                             }
                         )
                     }
@@ -462,7 +466,7 @@ internal fun CameraSettingsDialog(
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Frame Rate", style = MaterialTheme.typography.labelLarge)
+                Text("Frame Rate (Applied when Idle)", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     visibleFpsOptions(uiState).forEach { fps ->
                         FilterChip(
@@ -482,7 +486,7 @@ internal fun CameraSettingsDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        "Optical Stabilization",
+                        "Optical Stabilization (Applied when Idle)",
                         style = MaterialTheme.typography.bodyLarge,
                         modifier = Modifier.weight(1f)
                     )

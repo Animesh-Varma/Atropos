@@ -194,11 +194,18 @@ class AtroposViewModel : ViewModel() {
         if (resolved?.hdr == true) {
             val quality = resolved.quality ?: ""
             val ceiling = caps.hdrFpsCeilingFor(quality)
+            // Emit the notice whenever the user asked above the ceiling, but only
+            // overwrite the resolved fps if it is still above the ceiling. A
+            // rejected HDR30 combination has already been coerced to HDR24;
+            // re-deriving from the raw request would overwrite that choice.
             val requestedFps = state.fps
             if (requestedFps != null && requestedFps > ceiling) {
-                val clamped = caps.coerceFps(requestedFps, quality, hdr10Bit = true)
-                    ?: if (caps.isFpsSupported(ceiling, quality, hdr10Bit = true)) ceiling else null
-                resolved = resolved.copy(fps = clamped)
+                val currentFps = resolved.fps
+                if (currentFps == null || currentFps > ceiling) {
+                    val clamped = caps.coerceFps(currentFps ?: requestedFps, quality, hdr10Bit = true)
+                        ?: if (caps.isFpsSupported(ceiling, quality, hdr10Bit = true)) ceiling else null
+                    resolved = resolved.copy(fps = clamped)
+                }
                 clampMessage =
                     "10-bit HDR is capped at ${ceiling}fps on this camera; frame rate clamped."
             }

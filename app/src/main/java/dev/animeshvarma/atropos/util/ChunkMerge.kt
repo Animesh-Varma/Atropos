@@ -5,9 +5,10 @@ import kotlin.math.abs
 
 /**
  * Plan for turning the rolling buffer's 3-minute chunks into one continuous
- * file: every chunk is included whole, in order, and the expected duration is
- * the sum. No clipping means no keyframe rounding and therefore no dropped
- * frames at chunk boundaries.
+ * file: chunks are included in order, overlap at the tail and any audio-only
+ * lead at the head are trimmed, and the expected duration is the sum of the
+ * planned spans. Trimming stays on keyframes, so no frames are dropped at
+ * chunk boundaries.
  */
 internal object ChunkMerge {
 

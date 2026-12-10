@@ -32,12 +32,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal fun exportTimeoutMessage(
     reason: ExportTimeoutReason,
     stalledMs: Long,
-    absoluteMs: Long
+    absoluteMs: Long,
+    operation: String = "Export"
 ): String = when (reason) {
     ExportTimeoutReason.STALL ->
-        "Save All stalled: no output growth for ${stalledMs}ms. Raw chunks kept."
+        "$operation stalled: no output growth for ${stalledMs}ms. Raw chunks kept."
     ExportTimeoutReason.ABSOLUTE_CEILING ->
-        "Save All took longer than the ${absoluteMs / 60_000}-minute limit. Raw chunks kept."
+        "$operation took longer than the ${absoluteMs / 60_000}-minute limit. Raw chunks kept."
 }
 
 object VideoExporter {
@@ -85,7 +86,10 @@ object VideoExporter {
 
                     // Check if this chunk overlaps with our requested cut range. The
                     // start also skips the audio CameraX anchored before the first frame.
-                    val localStartMs = maxOf(0L, trimStartMs - fileGlobalStart) + audioLeadMs
+                    val selectedStartMs = maxOf(0L, trimStartMs - fileGlobalStart)
+                    // Only drop the audio-only head; a selection that already
+                    // starts on picture keeps its own start.
+                    val localStartMs = maxOf(selectedStartMs, audioLeadMs)
                     val localEndMs = minOf(durationMs, trimEndMs - fileGlobalStart)
                     if (trimEndMs > fileGlobalStart && trimStartMs < fileGlobalEnd && localEndMs > localStartMs) {
                         val clippingConfig = MediaItem.ClippingConfiguration.Builder()
@@ -374,6 +378,11 @@ object VideoExporter {
 
         val transformer = Transformer.Builder(context).build()
         val settled = AtomicBoolean(false)
+        val operation = when {
+            plan != null -> "Save All"
+            displayName?.startsWith("Atropos_Snippet") == true -> "Save Snippet"
+            else -> "Export"
+        }
         val tracker = ExportProgressTracker(exportStallTimeoutMs, exportAbsoluteTimeoutMs)
 
         // Progress-based watchdog: a healthy long export keeps growing the output file.
@@ -391,7 +400,8 @@ object VideoExporter {
                         val message = exportTimeoutMessage(
                             reason,
                             tracker.stalledForMs(now),
-                            exportAbsoluteTimeoutMs
+                            exportAbsoluteTimeoutMs,
+                            operation
                         )
                         Log.w(
                             TAG,
