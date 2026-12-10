@@ -9,7 +9,14 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+
+/**
+ * Warm paper, a step darker than Material's near-white (#FFFBFE). The permission
+ * screens sit on this, and the launcher icon uses the same family.
+ */
+private val PaperBackground = Color(0xFFF1ECE2)
 
 private val DarkColorScheme = darkColorScheme(
     primary = Purple80,
@@ -48,6 +55,10 @@ fun AtroposTheme(
 
         darkTheme -> DarkColorScheme
         else -> LightColorScheme
+    }.let { scheme ->
+        // Keep the dynamic accent, but not the near-white canvas: it is too bright
+        // next to the icon and in low light. Dark theme keeps its own background.
+        if (darkTheme) scheme else scheme.copy(background = PaperBackground)
     }
 
     MaterialTheme(

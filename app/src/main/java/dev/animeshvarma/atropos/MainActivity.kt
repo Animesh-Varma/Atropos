@@ -1,45 +1,55 @@
 package dev.animeshvarma.atropos
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import androidx.lifecycle.ViewModelProvider
+import dev.animeshvarma.atropos.permission.PermissionSnapshot
+import dev.animeshvarma.atropos.permission.PermissionStatus
+import dev.animeshvarma.atropos.permission.canAskForCameraAgain
+import dev.animeshvarma.atropos.permission.resolvePermissionStatus
 import dev.animeshvarma.atropos.ui.screens.AtroposAppOrchestrator
+import dev.animeshvarma.atropos.ui.screens.PermissionDeniedScreen
+import dev.animeshvarma.atropos.ui.screens.PermissionOnboardingScreen
 import dev.animeshvarma.atropos.ui.theme.AtroposTheme
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var viewModel: AtroposViewModel
 
-    // 1. Make permissions reactive using Compose State!
-    private var hasPermissions by mutableStateOf(false)
+    /** True once the system permission dialog has been shown at least once. */
+    private var hasRequestedPermissions by mutableStateOf(false)
 
-    private val requiredPermissions = arrayOf(
+    /** Re-read on every resume so returning from system settings recovers without a relaunch. */
+    private var permissionSnapshot by mutableStateOf(PermissionSnapshot())
+
+    private val permissions = arrayOf(
         Manifest.permission.CAMERA,
         Manifest.permission.RECORD_AUDIO
     )
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        // 2. Update state when user clicks "Allow"
-        hasPermissions = permissions.entries.all { it.value }
+    ) {
+        hasRequestedPermissions = true
+        permissionSnapshot = readPermissions()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -48,16 +58,11 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         viewModel = ViewModelProvider(this)[AtroposViewModel::class.java]
-
-        // 3. Check existing permissions immediately on app launch
-        hasPermissions = requiredPermissions.all {
-            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
-        }
-
-        // If not granted, request them right away
-        if (!hasPermissions) {
-            permissionLauncher.launch(requiredPermissions)
-        }
+        // Persisted, not just saved-instance-state: the denied screen (and its
+        // Open settings route) must survive a cold start, not only a rotation.
+        hasRequestedPermissions = getSharedPreferences(PERMISSION_PREFS, MODE_PRIVATE)
+            .getBoolean(KEY_REQUESTED, false)
+        permissionSnapshot = readPermissions()
 
         setContent {
             AtroposTheme {
@@ -65,21 +70,70 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    // 4. Gate the UI!
-                    // Do not load the camera or the orchestrator until permissions = true
-                    if (hasPermissions) {
-                        AtroposAppOrchestrator(viewModel)
-                    } else {
-                        // Show a loading/warning screen while the system popup is visible
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text("Camera and Audio permissions are required to record.")
-                        }
+                    val status = resolvePermissionStatus(permissionSnapshot)
+                    when (status) {
+                        PermissionStatus.ONBOARDING -> PermissionOnboardingScreen(
+                            onContinue = { requestPermissions() }
+                        )
+
+                        PermissionStatus.CAMERA_DENIED -> PermissionDeniedScreen(
+                            snapshot = permissionSnapshot,
+                            canAskAgain = canAskForCameraAgain(permissionSnapshot),
+                            onTryAgain = { requestPermissions() },
+                            onOpenSettings = { openAppSettings() }
+                        )
+
+                        PermissionStatus.READY, PermissionStatus.READY_SILENT ->
+                            AtroposAppOrchestrator(
+                                viewModel = viewModel,
+                                isAudioAvailable = status == PermissionStatus.READY
+                            )
                     }
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Re-check on every resume: recovery from system settings needs no relaunch.
+        permissionSnapshot = readPermissions()
+    }
+
+    private fun requestPermissions() {
+        hasRequestedPermissions = true
+        getSharedPreferences(PERMISSION_PREFS, MODE_PRIVATE).edit {
+            putBoolean(KEY_REQUESTED, true)
+        }
+        permissionLauncher.launch(permissions)
+    }
+
+    private fun readPermissions(): PermissionSnapshot {
+        val camera = granted(Manifest.permission.CAMERA)
+        val audio = granted(Manifest.permission.RECORD_AUDIO)
+        return PermissionSnapshot(
+            cameraGranted = camera,
+            audioGranted = audio,
+            cameraShowRationale = shouldShowRequestPermissionRationale(Manifest.permission.CAMERA),
+            audioShowRationale = shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO),
+            hasRequested = hasRequestedPermissions
+        )
+    }
+
+    private fun granted(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun openAppSettings() {
+        startActivity(
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", packageName, null)
+            )
+        )
+    }
+
+    private companion object {
+        const val PERMISSION_PREFS = "permission_state"
+        const val KEY_REQUESTED = "has_requested_permissions"
     }
 }

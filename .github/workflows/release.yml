@@ -1,0 +1,126 @@
+name: Release (manual)
+
+# Manual only. Tagging must not publish anything: the signed APK is built and
+# uploaded by hand. This workflow exists to reproduce a release build and its
+# checksum on a clean runner when needed.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag, e.g. v1.0.0'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # The ubuntu runner ships the Android SDK. android-actions/setup-android@v3
+      # requests the retired `tools` package and can fail before the build starts.
+      - name: Accept SDK licenses and install platform
+        run: |
+          SDKM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
+          yes | "$SDKM" --licenses >/dev/null || true
+          "$SDKM" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Derive and validate version from tag
+        id: version
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          eval "$(bash scripts/release-version.sh "${RELEASE_TAG}")"
+          # Hard failure if anything overrides a different version than the tag.
+          if [[ "v${VERSION_NAME}" != "${RELEASE_TAG}" ]]; then
+            echo "error: tag ${RELEASE_TAG} disagrees with version ${VERSION_NAME}" >&2
+            exit 1
+          fi
+          if [[ -n "${EXPECTED_VERSION_NAME:-}" && "${EXPECTED_VERSION_NAME}" != "${VERSION_NAME}" ]]; then
+            echo "error: EXPECTED_VERSION_NAME ${EXPECTED_VERSION_NAME} disagrees with tag ${RELEASE_TAG}" >&2
+            exit 1
+          fi
+          echo "VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare signing (optional)
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${KEYSTORE_BASE64}" ]]; then
+            for v in KEY_ALIAS STORE_PASSWORD KEY_PASSWORD; do
+              if [[ -n "${!v:-}" ]]; then
+                echo "error: KEYSTORE_BASE64 is missing but $v is set; refusing partial signing config" >&2
+                exit 1
+              fi
+            done
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "No signing secrets: building an unsigned artifact."
+            exit 0
+          fi
+          for v in KEY_ALIAS STORE_PASSWORD KEY_PASSWORD; do
+            if [[ -z "${!v:-}" ]]; then
+              echo "error: KEYSTORE_BASE64 is set but $v is missing" >&2
+              exit 1
+            fi
+          done
+          keystore="${RUNNER_TEMP}/release.keystore"
+          printf '%s' "${KEYSTORE_BASE64}" | base64 -d > "$keystore"
+          # Only the non-secret location and alias go into the shared environment.
+          # The passwords are passed to the build step alone, so they never reach
+          # later steps.
+          {
+            echo "KEYSTORE_PATH=$keystore"
+            echo "KEY_ALIAS=${KEY_ALIAS}"
+          } >> "$GITHUB_ENV"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build release APK
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew --no-daemon assembleRelease
+
+      - name: Collect APK and checksum
+        id: artifacts
+        run: |
+          set -euo pipefail
+          apk="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)"
+          if [[ -z "$apk" ]]; then
+            echo "error: no release APK produced" >&2
+            exit 1
+          fi
+          cp "$apk" "Atropos-v${VERSION_NAME}.apk"
+          sha256sum "Atropos-v${VERSION_NAME}.apk" > SHA256SUMS
+          echo "apk=Atropos-v${VERSION_NAME}.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Generate release notes from template
+        run: bash scripts/release-notes.sh "${{ inputs.tag }}" "${{ steps.signing.outputs.signed }}" RELEASE_NOTES.md
+
+      - name: Upload APK, checksum and notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: atropos-release-${{ env.VERSION_NAME }}
+          path: |
+            Atropos-v${{ env.VERSION_NAME }}.apk
+            SHA256SUMS
+            RELEASE_NOTES.md

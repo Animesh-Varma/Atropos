@@ -1,11 +1,18 @@
 package dev.animeshvarma.atropos.ui.screens
 
+import android.util.Log
 import android.widget.Toast
 import androidx.compose.animation.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
@@ -25,17 +32,73 @@ import dev.animeshvarma.atropos.AtroposViewModel
 import dev.animeshvarma.atropos.camera.CameraPreviewBase
 import dev.animeshvarma.atropos.camera.VideoBufferManager
 import dev.animeshvarma.atropos.model.AppMode
+import dev.animeshvarma.atropos.model.AtroposUiState
+import dev.animeshvarma.atropos.camera.CameraCombination
+import dev.animeshvarma.atropos.camera.OFFERED_FPS
 import dev.animeshvarma.atropos.ui.components.LiquidRecordButtons
 import dev.animeshvarma.atropos.ui.components.SnapshotPromptDialog
 import dev.animeshvarma.atropos.ui.components.StopWarningDialog
 import dev.animeshvarma.atropos.ui.components.formatTime
 
+/**
+ * Height-constrained, scrollable Material 3 settings dialog. Fixes landscape
+ * clipping (Realme 7 2400x1080) where fps/OIS rows fell outside a fixed-height
+ * dialog. Every row is reachable at small heights.
+ */
+@Composable
+private fun ScrollableSettingsDialog(
+    title: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onDismiss: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        val configuration = LocalConfiguration.current
+        val maxHeight = (configuration.screenHeightDp * 0.85f).dp
+        Surface(
+            shape = MaterialTheme.shapes.extraLarge,
+            tonalElevation = 6.dp,
+            modifier = Modifier.fillMaxWidth().heightIn(max = maxHeight)
+        ) {
+            // Whole dialog body scrolls; every row and Done are reachable even at 1080px
+            // landscape heights. D2: options stay visible, enabled state changes.
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(24.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(icon, contentDescription = null)
+                    Text(title, style = MaterialTheme.typography.headlineSmall)
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+                content()
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onDismiss) { Text("Done") }
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun AtroposAppOrchestrator(viewModel: AtroposViewModel) {
+fun AtroposAppOrchestrator(viewModel: AtroposViewModel, isAudioAvailable: Boolean = true) {
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     val bufferManager = remember { VideoBufferManager(context) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    // UI surface for Save All failures: state is shown once, then cleared.
+    LaunchedEffect(uiState.saveAllError) {
+        val message = uiState.saveAllError ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message)
+        viewModel.clearSaveAllError()
+    }
 
     // UI Flags for floating dialogs over the active background recording
     var showSnapshotDialog by remember { mutableStateOf(false) }
@@ -55,6 +118,21 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel) {
         bufferManager.onSizeUpdated = { sizeMb -> viewModel.updateRealSize(sizeMb) }
     }
 
+    // Visible surface for camera errors instead of a crash
+    LaunchedEffect(uiState.cameraError) {
+        val message = uiState.cameraError
+        if (message != null) {
+            snackbarHostState.showSnackbar(message)
+            viewModel.setCameraError(null)
+        }
+    }
+    // One-shot notices (e.g. HDR fps downgrade) survive rebind and are consumed once.
+    LaunchedEffect(uiState.notice?.id) {
+        val notice = uiState.notice ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(notice.message)
+        viewModel.consumeNotice(notice.id)
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
 
         // LAYER 1: The Camera Engine
@@ -64,7 +142,12 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel) {
                 bufferManager = bufferManager,
                 isTorchOn = isTorchOn,
                 showGridLines = showGrid,
-                showExposureSlider = showExposureSlider
+                showExposureSlider = showExposureSlider,
+                onCameraCapabilitiesChanged = { viewModel.setCameraCapabilities(it) },
+                onCameraError = { viewModel.setCameraError(it) },
+                onCombinationBound = { viewModel.setLastKnownGoodCombination(it) },
+                onCombinationRejected = { viewModel.markCombinationRejected(it) },
+                onRecordingAborted = { viewModel.stopRecording() }
             )
         }
 
@@ -168,11 +251,19 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel) {
                                         IconButton(onClick = { isTorchOn = !isTorchOn }) {
                                             Icon(if (isTorchOn) Icons.Default.FlashlightOn else Icons.Default.FlashlightOff, "Flash")
                                         }
-                                        IconButton(onClick = {
-                                            isMicMuted = !isMicMuted
-                                            bufferManager.setMicMuted(isMicMuted)
-                                        }) {
-                                            Icon(if (isMicMuted) Icons.Default.MicOff else Icons.Default.Mic, "Microphone")
+                                        // D2: the control stays visible; when the mic is denied it is
+                                        // disabled and explained rather than hidden.
+                                        IconButton(
+                                            onClick = {
+                                                isMicMuted = !isMicMuted
+                                                bufferManager.setMicMuted(isMicMuted)
+                                            },
+                                            enabled = isAudioAvailable
+                                        ) {
+                                            Icon(
+                                                if (isMicMuted) Icons.Default.MicOff else Icons.Default.Mic,
+                                                if (isAudioAvailable) "Microphone" else "Microphone (permission denied)"
+                                            )
                                         }
                                         IconButton(onClick = { showGrid = !showGrid }) {
                                             Icon(
@@ -197,6 +288,20 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel) {
                     }
                 }
 
+                if (!isAudioAvailable) {
+                    Surface(
+                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 112.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Text(
+                            "Microphone permission denied — recording silently",
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
+
                 // --- BOTTOM: LIQUID RECORD BUTTONS ---
                 Box(modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 32.dp)) {
                     LiquidRecordButtons(
@@ -218,52 +323,12 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel) {
         // LAYER 4: M3 Settings Dialogs
         // LAYER 4: M3 Settings Dialogs
         if (showCameraSettings) {
-            AlertDialog(
-                onDismissRequest = { showCameraSettings = false },
-                icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                title = { Text("Camera Settings") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("Resolution (Applied when Idle)", style = MaterialTheme.typography.labelLarge)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                listOf("HD", "FHD", "4K").forEach { res ->
-                                    FilterChip(
-                                        selected = uiState.videoQuality == res,
-                                        onClick = { viewModel.setVideoQuality(res) }, // Linked
-                                        label = { Text(res) }
-                                    )
-                                }
-                            }
-                        }
-
-                        // NEW: Frame Rate Selector
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("Frame Rate", style = MaterialTheme.typography.labelLarge)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                listOf(24, 30, 60).forEach { fps ->
-                                    FilterChip(
-                                        selected = uiState.fps == fps,
-                                        onClick = { viewModel.setFps(fps) },
-                                        label = { Text("${fps}fps") }
-                                    )
-                                }
-                            }
-                        }
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Optical Stabilization", style = MaterialTheme.typography.bodyLarge)
-                            Switch(checked = uiState.isOisEnabled, onCheckedChange = { viewModel.setOisEnabled(it) }) // Linked
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = { showCameraSettings = false }) { Text("Done") }
-                }
+            CameraSettingsDialog(
+                uiState = uiState,
+                onDismiss = { showCameraSettings = false },
+                onQuality = { viewModel.setVideoQuality(it) },
+                onFps = { viewModel.setFps(it) },
+                onOis = { viewModel.setOisEnabled(it) }
             )
         }
 
@@ -280,7 +345,12 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel) {
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("10-Bit HDR Video", style = MaterialTheme.typography.bodyLarge)
-                            Switch(checked = uiState.is10BitHdr, onCheckedChange = { viewModel.set10BitHdr(it) }) // Linked
+                            Switch(
+                                checked = uiState.is10BitHdr,
+                                // Disable when the camera advertises no 10-bit HDR dynamic range
+                                enabled = uiState.cameraCapabilities.supports10BitHdr,
+                                onCheckedChange = { viewModel.set10BitHdr(it) } // Linked
+                            )
                         }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -311,10 +381,22 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel) {
                     showSnapshotDialog = false
                     Toast.makeText(context, "Saving Full Buffer to Gallery...", Toast.LENGTH_SHORT).show()
                     bufferManager.pauseForSnapshot {
-                        bufferManager.exportBufferToGallery {
-                            viewModel.stopRecording()
-                            Toast.makeText(context, "Saved Successfully!", Toast.LENGTH_LONG).show()
-                        }
+                        bufferManager.exportBufferToGallery(
+                            onComplete = {
+                                viewModel.stopRecording()
+                                Toast.makeText(context, "Saved Successfully!", Toast.LENGTH_LONG).show()
+                            },
+                            onError = { e ->
+                                // Keep the raw chunks and resume recording; surface the failure visibly.
+                                Log.w("AtroposSaveAll", "Save All failed: ${e.javaClass.simpleName}: ${e.message}", e)
+                                viewModel.saveAllFailed(e)
+                                // Do not restart a session the user stopped during the export.
+                                val mode = viewModel.uiState.value.currentMode
+                                if (mode == AppMode.RECORDING_AWAKE || mode == AppMode.RECORDING_ASLEEP) {
+                                    bufferManager.startRollingBuffer()
+                                }
+                            }
+                        )
                     }
                 },
                 onCancel = {
@@ -345,5 +427,110 @@ fun AtroposAppOrchestrator(viewModel: AtroposViewModel) {
                 onCutFurther = { }
             )
         }
+
+        // Visible camera error/notice and Save All failure surface (Material 3 snackbar)
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 96.dp)
+        )
     }
+}
+
+/** Camera settings dialog, extracted so its enabled/selected states are testable. */
+@Composable
+internal fun CameraSettingsDialog(
+    uiState: AtroposUiState,
+    onDismiss: () -> Unit,
+    onQuality: (String) -> Unit,
+    onFps: (Int) -> Unit,
+    onOis: (Boolean) -> Unit
+) {
+    ScrollableSettingsDialog(
+        title = "Camera Settings",
+        icon = Icons.Default.Settings,
+        onDismiss = onDismiss
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Resolution (Applied when Idle)", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("HD", "FHD", "4K").forEach { res ->
+                        FilterChip(
+                            selected = uiState.videoQuality == res,
+                            enabled = uiState.currentMode == AppMode.IDLE && resolutionOptionEnabled(uiState, res),
+                            onClick = { onQuality(res) },
+                            label = { Text(res) }
+                        )
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Frame Rate (Applied when Idle)", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    visibleFpsOptions(uiState).forEach { fps ->
+                        FilterChip(
+                            selected = uiState.fps == fps,
+                            enabled = uiState.currentMode == AppMode.IDLE && fpsOptionEnabled(uiState, fps),
+                            onClick = { onFps(fps) },
+                            label = { Text("${fps}fps") }
+                        )
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "Optical Stabilization (Applied when Idle)",
+                        style = MaterialTheme.typography.bodyLarge,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = uiState.isOisEnabled,
+                        enabled = uiState.currentMode == AppMode.IDLE && uiState.cameraCapabilities.supportsOis,
+                        onCheckedChange = onOis
+                    )
+                }
+                if (!uiState.cameraCapabilities.supportsOis) {
+                    Text(
+                        "Not supported by this camera",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** All offered fps options are rendered (visible-and-disabled, never hidden). */
+internal fun visibleFpsOptions(@Suppress("UNUSED_PARAMETER") uiState: AtroposUiState): List<Int> = OFFERED_FPS
+
+/** Labels rendered for the fps row, e.g. `["24fps","30fps","60fps"]`. */
+internal fun visibleFpsLabels(uiState: AtroposUiState): List<String> = visibleFpsOptions(uiState).map { "${it}fps" }
+
+/** Whether the fps chip is enabled: supported quality x fps x HDR tuple and not rejected this session. */
+internal fun fpsOptionEnabled(uiState: AtroposUiState, fps: Int): Boolean {
+    val caps = uiState.cameraCapabilities
+    val quality = uiState.videoQuality ?: return false
+    // 10-bit HDR is capped per quality (Pixel 9 HAL rejects fps > 30 under Hlg10).
+    if (uiState.is10BitHdr && fps > caps.hdrFpsCeilingFor(quality)) return false
+    return caps.isCombinationSupported(quality, fps, uiState.is10BitHdr) &&
+        CameraCombination(quality, fps, uiState.is10BitHdr) !in uiState.rejectedCombinations
+}
+
+/**
+ * Whether a resolution chip is enabled: supported under the current HDR mode and
+ * its current tuple not rejected this session. Disabled chips stay visible.
+ */
+internal fun resolutionOptionEnabled(uiState: AtroposUiState, quality: String): Boolean {
+    val caps = uiState.cameraCapabilities
+    val hdr = uiState.is10BitHdr
+    if (!caps.isQualitySupported(quality, hdr)) return false
+    return CameraCombination(quality, uiState.fps, hdr) !in uiState.rejectedCombinations
 }
