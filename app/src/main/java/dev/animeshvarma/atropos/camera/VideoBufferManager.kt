@@ -125,130 +125,9 @@ class VideoBufferManager(private val context: Context) {
         // A snapshot request from before this run is stale.
         pendingFinalizeAction = null
         chunkingJob = scope.launch(Dispatchers.Main) {
-            var currentStart: CompletableDeferred<Unit>? = null
-            var currentFinalize: CompletableDeferred<Unit>? = null
             try {
-                while (isActive) {
-                    val chunkFile = File(bufferDirectory, "chunk_${System.currentTimeMillis()}.mp4")
-                    val outputOptions = FileOutputOptions.Builder(chunkFile).build()
-
-                    val startDeferred = CompletableDeferred<Unit>()
-                    val finalizeDeferred = CompletableDeferred<Unit>()
-                    currentStart = startDeferred
-                    currentFinalize = finalizeDeferred
-
-                    // prepareRecording can throw; never escape launch. Audio is optional:
-                    // record silently when RECORD_AUDIO is denied.
-                    val pendingRecording = try {
-                        val prepared = recorder.prepareRecording(context, outputOptions)
-                        if (
-                            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                            PackageManager.PERMISSION_GRANTED
-                        ) {
-                            prepared.withAudioEnabled()
-                        } else {
-                            prepared
-                        }
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Failed to prepare recording", e)
-                        if (chunkFile.exists()) chunkFile.delete()
-                        startDeferred.complete(Unit)
-                        finalizeDeferred.complete(Unit)
-                        failRollingBuffer("Couldn't start recording on this camera: ${safeReason(e)}")
-                        return@launch
-                    }
-
-                    // Completes when the encoder produces its first bytes (muxer starts / keyframe).
-                    val firstFrameDeferred = CompletableDeferred<Unit>()
-
-                    // Bounded start retry; never an infinite `while` swallowing everything.
-                    val eventHandler: (VideoRecordEvent) -> Unit = { event ->
-                        handleVideoEvent(event, startDeferred, finalizeDeferred, firstFrameDeferred, chunkFile)
-                    }
-
-                    var isStarted = false
-                    var attempts = 0
-                    while (isActive && !isStarted && attempts < maxStartAttempts) {
-                        attempts++
-                        try {
-                            val hook = startRecordingHook
-                            if (hook != null) {
-                                hook.invoke(pendingRecording, eventHandler)
-                                activeRecording = null
-                            } else {
-                                activeRecording = pendingRecording.start(ContextCompat.getMainExecutor(context)) { event -> eventHandler(event) }
-                            }
-                            isStarted = true
-                        } catch (e: Exception) {
-                            delay(startRetryDelayMs)
-                        }
-                    }
-
-                    if (!isStarted) {
-                        // Bounded retry exhausted / not active. Complete deferreds; stop; allow recovery.
-                        startDeferred.complete(Unit)
-                        finalizeDeferred.complete(Unit)
-                        if (chunkFile.exists()) chunkFile.delete()
-                        stopActiveRecordingQuietly()
-                        failRollingBuffer("Couldn't start recording on this camera after $maxStartAttempts attempts")
-                        return@launch
-                    }
-
-                    // Bounded start wait; if VideoRecordEvent.Start never arrives, don't suspend forever.
-                    val started = withTimeoutOrNull(startTimeoutMs) {
-                        startDeferred.await()
-                        true
-                    } ?: false
-                    if (!started) {
-                        startDeferred.complete(Unit)
-                        finalizeDeferred.complete(Unit)
-                        if (chunkFile.exists()) chunkFile.delete()
-                        stopActiveRecordingQuietly()
-                        failRollingBuffer("Recording didn't start in time; stopping buffer to allow recovery")
-                        return@launch
-                    }
-
-                    // Keyframe watchdog (D3 extended to the encoder). Advertisements lie; if no
-                    // first frame arrives within a bounded window, abort instead of freezing.
-                    val sawFrame = withTimeoutOrNull(keyframeTimeoutMs) {
-                        firstFrameDeferred.await()
-                        true
-                    } ?: false
-                    if (!sawFrame) {
-                        startDeferred.complete(Unit)
-                        finalizeDeferred.complete(Unit)
-                        if (chunkFile.exists()) chunkFile.delete()
-                        stopActiveRecordingQuietly()
-                        failStalled(
-                            "No video keyframe was produced within ${keyframeTimeoutMs}ms; " +
-                                "aborting and restoring the last good configuration"
-                        )
-                        return@launch
-                    }
-
-                    try {
-                        delay(chunkDurationMs)
-                        stopWithTimeout(STOP_TIMEOUT_MS)
-                    } catch (e: CancellationException) {
-                        stopActiveRecordingQuietly()
-                        throw e
-                    }
-
-                    // Bounded finalize; no indefinite hang if Finalize isn't emitted / stop throws.
-                    val finalized = withTimeoutOrNull(finalizeTimeoutMs) {
-                        finalizeDeferred.await()
-                        true
-                    } ?: false
-
-                    if (!finalized) {
-                        finalizeDeferred.complete(Unit)
-                        stopActiveRecordingQuietly()
-                        failRollingBuffer("Recording didn't finalize in time; stopping buffer to allow recovery")
-                        return@launch
-                    }
-
-                    currentStart = null
-                    currentFinalize = null
+                while (isActive && recordNextChunk()) {
+                    // Chunk completed; immediately start the next one.
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -256,14 +135,161 @@ class VideoBufferManager(private val context: Context) {
                 Log.e(TAG, "Rolling buffer stopped", e)
                 onCameraError?.invoke("Recording stopped unexpectedly: ${safeReason(e)}")
             } finally {
-                // startDeferred/finalizeDeferred always completed; active recording stopped; job cleared.
-                // Keep pendingFinalizeAction: a cancelled snapshot still needs the Finalize event to
-                // run its export after the last chunk is queued.
-                currentStart?.complete(Unit)
-                currentFinalize?.complete(Unit)
+                // Keep pendingFinalizeAction: a cancelled snapshot still needs the Finalize
+                // event to run its export after the last chunk is queued.
                 stopActiveRecordingQuietly()
             }
         }
+    }
+
+    /**
+     * Records and finalizes one chunk. Returns true when the chunk was queued and the
+     * rolling loop should continue; false when the buffer has been stopped for recovery.
+     */
+    private suspend fun recordNextChunk(): Boolean {
+        val chunkFile = File(bufferDirectory, "chunk_${System.currentTimeMillis()}.mp4")
+        val outputOptions = FileOutputOptions.Builder(chunkFile).build()
+        val startDeferred = CompletableDeferred<Unit>()
+        val finalizeDeferred = CompletableDeferred<Unit>()
+        val firstFrameDeferred = CompletableDeferred<Unit>()
+        try {
+            val recording = prepareChunkRecording(chunkFile, outputOptions, startDeferred, finalizeDeferred)
+                ?: return false
+            val eventHandler: (VideoRecordEvent) -> Unit = { event ->
+                handleVideoEvent(event, startDeferred, finalizeDeferred, firstFrameDeferred, chunkFile)
+            }
+            if (!startRecordingWithRetry(recording, eventHandler, chunkFile, startDeferred, finalizeDeferred)) {
+                return false
+            }
+            if (!awaitStart(startDeferred)) {
+                return failChunk(
+                    chunkFile, startDeferred, finalizeDeferred,
+                    "Recording didn't start in time; stopping buffer to allow recovery"
+                )
+            }
+            if (!awaitFirstFrame(firstFrameDeferred)) {
+                return failChunk(
+                    chunkFile, startDeferred, finalizeDeferred,
+                    "No video keyframe was produced within ${keyframeTimeoutMs}ms; " +
+                        "aborting and restoring the last good configuration",
+                    stalled = true
+                )
+            }
+            if (!recordAndFinalize(finalizeDeferred)) {
+                return failChunk(
+                    chunkFile, startDeferred, finalizeDeferred,
+                    "Recording didn't finalize in time; stopping buffer to allow recovery"
+                )
+            }
+            return true
+        } finally {
+            // Never leave the event handler or a cancelled snapshot waiting on a dead chunk.
+            startDeferred.complete(Unit)
+            finalizeDeferred.complete(Unit)
+            firstFrameDeferred.complete(Unit)
+        }
+    }
+
+    private fun prepareChunkRecording(
+        chunkFile: File,
+        outputOptions: FileOutputOptions,
+        startDeferred: CompletableDeferred<Unit>,
+        finalizeDeferred: CompletableDeferred<Unit>
+    ): PendingRecording? {
+        return try {
+            val prepared = recorder.prepareRecording(context, outputOptions)
+            if (
+                ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                prepared.withAudioEnabled()
+            } else {
+                prepared
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to prepare recording", e)
+            failChunk(
+                chunkFile, startDeferred, finalizeDeferred,
+                "Couldn't start recording on this camera: ${safeReason(e)}"
+            )
+            null
+        }
+    }
+
+    private suspend fun startRecordingWithRetry(
+        recording: PendingRecording,
+        eventHandler: (VideoRecordEvent) -> Unit,
+        chunkFile: File,
+        startDeferred: CompletableDeferred<Unit>,
+        finalizeDeferred: CompletableDeferred<Unit>
+    ): Boolean {
+        var isStarted = false
+        var attempts = 0
+        while (currentCoroutineContext().isActive && !isStarted && attempts < maxStartAttempts) {
+            attempts++
+            try {
+                val hook = startRecordingHook
+                if (hook != null) {
+                    hook.invoke(recording, eventHandler)
+                    activeRecording = null
+                } else {
+                    activeRecording = recording.start(ContextCompat.getMainExecutor(context)) { event ->
+                        eventHandler(event)
+                    }
+                }
+                isStarted = true
+            } catch (e: Exception) {
+                delay(startRetryDelayMs)
+            }
+        }
+        if (!isStarted) {
+            failChunk(
+                chunkFile, startDeferred, finalizeDeferred,
+                "Couldn't start recording on this camera after $maxStartAttempts attempts"
+            )
+        }
+        return isStarted
+    }
+
+    private suspend fun awaitStart(startDeferred: CompletableDeferred<Unit>): Boolean =
+        withTimeoutOrNull(startTimeoutMs) {
+            startDeferred.await()
+            true
+        } ?: false
+
+    private suspend fun awaitFirstFrame(firstFrameDeferred: CompletableDeferred<Unit>): Boolean =
+        withTimeoutOrNull(keyframeTimeoutMs) {
+            firstFrameDeferred.await()
+            true
+        } ?: false
+
+    private suspend fun recordAndFinalize(finalizeDeferred: CompletableDeferred<Unit>): Boolean {
+        try {
+            delay(chunkDurationMs)
+            stopWithTimeout(STOP_TIMEOUT_MS)
+        } catch (e: CancellationException) {
+            stopActiveRecordingQuietly()
+            throw e
+        }
+        return withTimeoutOrNull(finalizeTimeoutMs) {
+            finalizeDeferred.await()
+            true
+        } ?: false
+    }
+
+    private fun failChunk(
+        chunkFile: File,
+        startDeferred: CompletableDeferred<Unit>,
+        finalizeDeferred: CompletableDeferred<Unit>,
+        message: String,
+        stalled: Boolean = false
+    ): Boolean {
+        startDeferred.complete(Unit)
+        finalizeDeferred.complete(Unit)
+        if (chunkFile.exists()) chunkFile.delete()
+        stopActiveRecordingQuietly()
+        if (stalled) failStalled(message) else failRollingBuffer(message)
+        return false
     }
 
     private fun handleVideoEvent(

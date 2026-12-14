@@ -22,6 +22,7 @@ import androidx.media3.transformer.Transformer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -365,107 +366,169 @@ object VideoExporter {
         onError: (Exception) -> Unit
     ) {
         if (outputFile.exists()) outputFile.delete()
-        val sequence = EditedMediaItemSequence(items)
-        val compositionBuilder = Composition.Builder(listOf(sequence))
+        val composition = buildComposition(items, transmux, forceAudioTrack)
+        val transformer = Transformer.Builder(context).build()
+        val settled = AtomicBoolean(false)
+        val operation = exportOperation(plan, displayName)
+        val tracker = ExportProgressTracker(exportStallTimeoutMs, exportAbsoluteTimeoutMs)
+        val watchdog = launchExportWatchdog(
+            transformer, outputFile, sourceFiles, items.size, transmux,
+            settled, tracker, operation, onError
+        )
+        transformer.addListener(
+            exportListener(
+                context, outputFile, displayName, sourceFiles, plan, saveToGallery,
+                transmux, settled, watchdog, onSuccess, onError
+            )
+        )
+        startTransformer(transformer, composition, outputFile)
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun buildComposition(
+        items: List<EditedMediaItem>,
+        transmux: Boolean,
+        forceAudioTrack: Boolean
+    ): Composition {
+        val builder = Composition.Builder(listOf(EditedMediaItemSequence(items)))
         if (transmux) {
             // Same-codec chunks: preserve audio/video timestamps instead of re-encoding,
             // which was dropping ~40-90ms of audio at each join.
-            compositionBuilder.setTransmuxAudio(true)
-            compositionBuilder.setTransmuxVideo(true)
+            builder.setTransmuxAudio(true)
+            builder.setTransmuxVideo(true)
         }
-        if (forceAudioTrack) compositionBuilder.experimentalSetForceAudioTrack(true)
-        val composition = compositionBuilder.build()
+        if (forceAudioTrack) builder.experimentalSetForceAudioTrack(true)
+        return builder.build()
+    }
 
-        val transformer = Transformer.Builder(context).build()
-        val settled = AtomicBoolean(false)
-        val operation = when {
-            plan != null -> "Save All"
-            displayName?.startsWith("Atropos_Snippet") == true -> "Save Snippet"
-            else -> "Export"
-        }
-        val tracker = ExportProgressTracker(exportStallTimeoutMs, exportAbsoluteTimeoutMs)
+    private fun exportOperation(plan: ChunkMerge.Plan?, displayName: String?): String = when {
+        plan != null -> "Save All"
+        displayName?.startsWith("Atropos_Snippet") == true -> "Save Snippet"
+        else -> "Export"
+    }
 
-        // Progress-based watchdog: a healthy long export keeps growing the output file.
-        // Only a real stall (or the absolute ceiling) cancels work.
-        val watchdog = CoroutineScope(Dispatchers.Main).launch {
-            tracker.start(SystemClock.elapsedRealtime())
-            while (!settled.get()) {
-                delay(exportWatchdogPollMs)
-                if (settled.get()) break
-                val size = if (outputFile.exists()) outputFile.length() else 0L
-                val now = SystemClock.elapsedRealtime()
-                val reason = tracker.onSample(now, size)
-                if (reason != null) {
-                    if (settled.compareAndSet(false, true)) {
-                        val message = exportTimeoutMessage(
-                            reason,
-                            tracker.stalledForMs(now),
-                            exportAbsoluteTimeoutMs,
-                            operation
-                        )
-                        Log.w(
-                            TAG,
-                            "Save All export timeout ($reason): $message " +
-                                "(items=${items.size}, transmux=$transmux, elapsed=${now}ms)"
-                        )
-                        cancelExport(transformer, reason)
-                        ChunkMerge.handleExportFailure(outputFile, sourceFiles, TimeoutException(message))
-                        onError(TimeoutException(message))
-                    }
-                    break
-                }
-            }
-        }
-
-        transformer.addListener(object : Transformer.Listener {
-            override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                if (!settled.compareAndSet(false, true)) return
-                watchdog.cancel()
-                CoroutineScope(Dispatchers.IO).launch {
-                    try {
-                        if (plan != null) {
-                            val actual = durationMsOf(outputFile)
-                            if (actual == null || !ChunkMerge.durationMatches(plan, actual, MERGE_DURATION_TOLERANCE_MS)) {
-                                Log.w(
-                                    TAG,
-                                    "Save All duration mismatch: planned ${plan.totalDurationMs}ms, " +
-                                        "actual ${actual ?: "unknown"}ms, chunks ${plan.clips.size}"
-                                )
-                                throw Exception(
-                                    "Merged duration ${actual ?: "unknown"}ms does not match planned ${plan.totalDurationMs}ms"
-                                )
-                            }
-                        }
-                        if (saveToGallery) {
-                            saveToGallery(context, outputFile, displayName ?: "Atropos_Recording.mp4")
-                        }
-                        withContext(Dispatchers.Main) { onSuccess() }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Save All finalize failed: ${e.javaClass.simpleName}: ${e.message}", e)
-                        ChunkMerge.handleExportFailure(outputFile, sourceFiles, e)
-                        withContext(Dispatchers.Main) { onError(e) }
-                    }
-                }
-            }
-
-            override fun onError(
-                composition: Composition,
-                exportResult: ExportResult,
-                exportException: ExportException
-            ) {
-                if (!settled.compareAndSet(false, true)) return
-                watchdog.cancel()
+    @OptIn(UnstableApi::class)
+    private fun launchExportWatchdog(
+        transformer: Transformer,
+        outputFile: File,
+        sourceFiles: List<File>,
+        itemCount: Int,
+        transmux: Boolean,
+        settled: AtomicBoolean,
+        tracker: ExportProgressTracker,
+        operation: String,
+        onError: (Exception) -> Unit
+    ) = CoroutineScope(Dispatchers.Main).launch {
+        tracker.start(SystemClock.elapsedRealtime())
+        while (!settled.get()) {
+            delay(exportWatchdogPollMs)
+            if (settled.get()) break
+            val size = if (outputFile.exists()) outputFile.length() else 0L
+            val now = SystemClock.elapsedRealtime()
+            val reason = tracker.onSample(now, size) ?: continue
+            if (settled.compareAndSet(false, true)) {
+                val message = exportTimeoutMessage(
+                    reason,
+                    tracker.stalledForMs(now),
+                    exportAbsoluteTimeoutMs,
+                    operation
+                )
                 Log.w(
                     TAG,
-                    "Save All export failed (transmux=$transmux): " +
-                        "${exportException.javaClass.simpleName}: ${exportException.message}",
-                    exportException
+                    "Save All export timeout ($reason): $message " +
+                        "(items=$itemCount, transmux=$transmux, elapsed=${now}ms)"
                 )
-                ChunkMerge.handleExportFailure(outputFile, sourceFiles, exportException)
-                onError(exportException)
+                cancelExport(transformer, reason)
+                ChunkMerge.handleExportFailure(outputFile, sourceFiles, TimeoutException(message))
+                onError(TimeoutException(message))
             }
-        })
+            break
+        }
+    }
 
+    @OptIn(UnstableApi::class)
+    private fun exportListener(
+        context: Context,
+        outputFile: File,
+        displayName: String?,
+        sourceFiles: List<File>,
+        plan: ChunkMerge.Plan?,
+        saveToGallery: Boolean,
+        transmux: Boolean,
+        settled: AtomicBoolean,
+        watchdog: Job,
+        onSuccess: () -> Unit,
+        onError: (Exception) -> Unit
+    ): Transformer.Listener = object : Transformer.Listener {
+        override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+            if (!settled.compareAndSet(false, true)) return
+            watchdog.cancel()
+            CoroutineScope(Dispatchers.IO).launch {
+                finalizeExport(
+                    context, outputFile, displayName, sourceFiles, plan,
+                    saveToGallery, onSuccess, onError
+                )
+            }
+        }
+
+        override fun onError(
+            composition: Composition,
+            exportResult: ExportResult,
+            exportException: ExportException
+        ) {
+            if (!settled.compareAndSet(false, true)) return
+            watchdog.cancel()
+            Log.w(
+                TAG,
+                "Save All export failed (transmux=$transmux): " +
+                    "${exportException.javaClass.simpleName}: ${exportException.message}",
+                exportException
+            )
+            ChunkMerge.handleExportFailure(outputFile, sourceFiles, exportException)
+            onError(exportException)
+        }
+    }
+
+    private suspend fun finalizeExport(
+        context: Context,
+        outputFile: File,
+        displayName: String?,
+        sourceFiles: List<File>,
+        plan: ChunkMerge.Plan?,
+        saveToGallery: Boolean,
+        onSuccess: () -> Unit,
+        onError: (Exception) -> Unit
+    ) {
+        try {
+            if (plan != null) validateDuration(plan, outputFile)
+            if (saveToGallery) saveToGallery(context, outputFile, displayName ?: "Atropos_Recording.mp4")
+            withContext(Dispatchers.Main) { onSuccess() }
+        } catch (e: Exception) {
+            Log.w(TAG, "Save All finalize failed: ${e.javaClass.simpleName}: ${e.message}", e)
+            ChunkMerge.handleExportFailure(outputFile, sourceFiles, e)
+            withContext(Dispatchers.Main) { onError(e) }
+        }
+    }
+
+    private fun validateDuration(plan: ChunkMerge.Plan, outputFile: File) {
+        val actual = durationMsOf(outputFile)
+        if (actual == null || !ChunkMerge.durationMatches(plan, actual, MERGE_DURATION_TOLERANCE_MS)) {
+            Log.w(
+                TAG,
+                "Save All duration mismatch: planned ${plan.totalDurationMs}ms, " +
+                    "actual ${actual ?: "unknown"}ms, chunks ${plan.clips.size}"
+            )
+            throw Exception(
+                "Merged duration ${actual ?: "unknown"}ms does not match planned ${plan.totalDurationMs}ms"
+            )
+        }
+    }
+
+    private fun startTransformer(
+        transformer: Transformer,
+        composition: Composition,
+        outputFile: File
+    ) {
         if (stallExportForTest) {
             Log.w(TAG, "Save All: stallExportForTest is set; Transformer not started")
         } else {
