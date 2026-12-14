@@ -451,8 +451,13 @@ internal fun CameraSettingsDialog(
         onDismiss = onDismiss
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Text(
+                "Changes apply when the camera is idle.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Resolution (Applied when Idle)", style = MaterialTheme.typography.labelLarge)
+                Text("Resolution", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("HD", "FHD", "4K").forEach { res ->
                         FilterChip(
@@ -466,7 +471,7 @@ internal fun CameraSettingsDialog(
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Frame Rate (Applied when Idle)", style = MaterialTheme.typography.labelLarge)
+                Text("Frame Rate", style = MaterialTheme.typography.labelLarge)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     visibleFpsOptions(uiState).forEach { fps ->
                         FilterChip(
@@ -486,7 +491,7 @@ internal fun CameraSettingsDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        "Optical Stabilization (Applied when Idle)",
+                        "Optical Stabilization",
                         style = MaterialTheme.typography.bodyLarge,
                         modifier = Modifier.weight(1f)
                     )

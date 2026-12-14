@@ -41,7 +41,7 @@ fun PermissionOnboardingScreen(
 ) {
     PermissionScaffold(
         title = "Before you record",
-        subtitle = "Atropos needs two permissions. Here is what each one is for."
+        subtitle = "Atropos needs two permissions."
     ) {
         PermissionRow(
             icon = Icons.Default.CameraAlt,
