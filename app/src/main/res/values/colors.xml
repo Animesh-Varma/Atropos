@@ -9,4 +9,5 @@
     <color name="white">#FFFFFFFF</color>
     <color name="paper_background">#FFF1ECE2</color>
     <color name="paper_background_dark">#FF0D1419</color>
+    <color name="splash_icon">#FF1B1B1D</color>
 </resources>

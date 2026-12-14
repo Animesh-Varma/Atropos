@@ -3,5 +3,6 @@
     <style name="Theme.Atropos" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/paper_background</item>
         <item name="android:windowSplashScreenBackground">@color/paper_background</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_monochrome</item>
     </style>
 </resources>

@@ -452,7 +452,7 @@ internal fun CameraSettingsDialog(
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text(
-                "Changes apply when the camera is idle.",
+                "Changes apply when not actively recording.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
