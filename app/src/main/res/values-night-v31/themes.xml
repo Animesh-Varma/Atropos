@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Atropos" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/paper_background_dark</item>
+        <item name="android:windowSplashScreenBackground">@color/paper_background_dark</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_monochrome</item>
+    </style>
+</resources>

@@ -1,0 +1,8 @@
+v1.0.0
+
+- Camera controls gated on device capability; invalid quality/fps/HDR combinations blocked or clamped
+- HDR frame-rate ceiling, announced once when it clamps
+- Recording with no video keyframe is aborted instead of showing a frozen preview
+- Permission onboarding: Continue, system prompt, settings after denial, silent video without mic
+- Save All merges the buffer into one file; audio/video aligned at export
+- Capture gap at chunk rotation reduced from ~7.8s to ~1.2s

@@ -31,11 +31,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.animeshvarma.atropos.model.AppMode
 import dev.animeshvarma.atropos.model.AtroposUiState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
+
+/** Which camera to probe and bind. Kept in one place so probing matches binding. */
+private val SELECTED_CAMERA_SELECTOR: CameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
 
 @OptIn(ExperimentalCamera2Interop::class)
 @Composable
@@ -45,6 +51,11 @@ fun CameraPreviewBase(
     isTorchOn: Boolean = false,
     showGridLines: Boolean = false,
     showExposureSlider: Boolean = false,
+    onCameraCapabilitiesChanged: (CameraCapabilities) -> Unit = {},
+    onCameraError: (String?) -> Unit = {},
+    onCombinationBound: (CameraCombination) -> Unit = {},
+    onCombinationRejected: (CameraCombination) -> Unit = {},
+    onRecordingAborted: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -56,12 +67,38 @@ fun CameraPreviewBase(
     var cameraControlRef by remember { mutableStateOf<CameraControl?>(null) }
     var cameraInfoRef by remember { mutableStateOf<CameraInfo?>(null) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+    var boundCombination by remember { mutableStateOf<CameraCombination?>(null) }
+    var rebindTrigger by remember { mutableStateOf(0) }
 
     // Gesture States
     var zoomRatio by remember { mutableFloatStateOf(1f) }
     var showZoomPill by remember { mutableStateOf(false) }
     var focusOffset by remember { mutableStateOf<Offset?>(null) }
     var exposureValue by remember { mutableFloatStateOf(0.5f) } // Default middle
+
+    val capabilities = uiState.cameraCapabilities
+
+    fun resetCameraOnFailure(message: String? = null) {
+        isCameraReady = false
+        cameraControlRef = null
+        cameraProviderRef?.let { safeUnbindAll { it.unbindAll() } }
+        bufferManager.stopRollingBuffer()
+        if (message != null) onCameraError(message)
+    }
+
+    // VideoBufferManager failures reset readiness + control and surface a message; nothing escapes.
+    LaunchedEffect(bufferManager) {
+        bufferManager.onCameraError = { message -> resetCameraOnFailure(message) }
+        bufferManager.onRecordingStalled = { message ->
+            // No keyframe: abort, reject the tuple, and restore the last good config.
+            isCameraReady = false
+            cameraControlRef = null
+            boundCombination?.let { onCombinationRejected(it) }
+            rebindTrigger++
+            onRecordingAborted()
+            onCameraError(message)
+        }
+    }
 
     // 1. GAPLESS LOOP & MODE MANAGER
     LaunchedEffect(uiState.currentMode, isCameraReady) {
@@ -79,51 +116,117 @@ fun CameraPreviewBase(
         }
     }
 
-    // 2. HARDWARE REBINDER (Only runs when IDLE for 4K and HDR rebuilding)
-    LaunchedEffect(uiState.videoQuality, uiState.is10BitHdr) {
-        if (uiState.currentMode == AppMode.IDLE && isCameraReady && cameraProviderRef != null && previewViewRef != null) {
-            bufferManager.updateHardwareConfig(uiState.videoQuality, uiState.is10BitHdr)
+    // 2. HARDWARE REBINDER. Binds on supported QUALITY alone. fps/HDR/OIS are
+    //    preferences handled in effect 3 — they never stop a bind or readiness.
+    //    quality x fps x HDR is validated as a tuple; if the advertisement was
+    //    permissive and bind is rejected, mark that tuple rejected for the
+    //    session and fall back to the last known-good config (bounded).
+    LaunchedEffect(uiState.videoQuality, uiState.is10BitHdr, uiState.fps, uiState.currentMode, capabilities, cameraProviderRef, previewViewRef, rebindTrigger) {
+        val provider = cameraProviderRef
+        val previewView = previewViewRef
+        if (uiState.currentMode != AppMode.IDLE || provider == null || previewView == null) return@LaunchedEffect
 
-            val preview = Preview.Builder().build().also {
-                it.setSurfaceProvider(previewViewRef!!.surfaceProvider)
-            }
-            try {
-                cameraProviderRef?.unbindAll()
-                val camera = cameraProviderRef?.bindToLifecycle(
-                    lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA,
-                    preview, bufferManager.videoCapture
-                )
-                cameraControlRef = camera?.cameraControl
-                cameraInfoRef = camera?.cameraInfo
-            } catch (e: Exception) { e.printStackTrace() }
+        if (!capabilities.isAvailable) {
+            resetCameraOnFailure()
+            onCameraError("Camera capabilities couldn't be read; not applying ${uiState.videoQuality}")
+            return@LaunchedEffect
         }
+
+        val requested = CameraCombination(uiState.videoQuality, uiState.fps, uiState.is10BitHdr)
+        var lastCamera: Camera? = null
+
+        val outcome = CameraBinding.bindWithFallback(
+            requested = requested,
+            capabilities = capabilities,
+            rejected = uiState.rejectedCombinations,
+            lastKnownGood = uiState.lastKnownGoodCombination
+        ) { binding ->
+            val camera = bindCamera(
+                provider = provider,
+                lifecycleOwner = lifecycleOwner,
+                previewView = previewView,
+                bufferManager = bufferManager,
+                qualityLabel = binding.quality!!,
+                is10BitHdr = binding.hdr
+            )
+            if (camera != null) lastCamera = camera
+            camera != null
+        }
+
+        // Persist every tuple attempted and rejected this pass BEFORE any failure return,
+        // so D3's "remember the result" holds even when nothing binds.
+        newlyRejected(uiState.rejectedCombinations, outcome).forEach(onCombinationRejected)
+
+        val camera = lastCamera
+        val bound = outcome.boundCombination
+        if (camera == null || bound == null) {
+            resetCameraOnFailure("No camera configuration could be bound on this device")
+            return@LaunchedEffect
+        }
+
+        cameraControlRef = camera.cameraControl
+        cameraInfoRef = camera.cameraInfo
+        boundCombination = bound
+        onCombinationBound(bound)
+        // Bind success is readiness (D1: independent of fps/preferences).
+        isCameraReady = true
+        onCameraError(
+            if (bound != requested) {
+                "Using ${describeCombo(bound.quality ?: "", bound.hdr)}: requested config unsupported"
+            } else null
+        )
     }
 
-    // 3. NATIVE HARDWARE CONTROLS (OIS & FPS via Camera2Interop)
-    // Runs instantly without breaking the recording loop!
-    LaunchedEffect(uiState.fps, uiState.isOisEnabled, cameraControlRef) {
-        cameraControlRef?.let { control ->
-            try {
-                val camera2Control = Camera2CameraControl.from(control)
-                val optionsBuilder = CaptureRequestOptions.Builder()
+    // 3. PREFERENCES (FPS + OIS via Camera2Interop). Apply when available, omit
+    //    when not. Never returns early, never resets/unbinds, never gates
+    //    readiness on a preference.
+    LaunchedEffect(boundCombination, uiState.isOisEnabled, capabilities, cameraControlRef) {
+        val control = cameraControlRef ?: return@LaunchedEffect
+        val combo = boundCombination ?: return@LaunchedEffect
+        val qualityLabel = combo.quality ?: return@LaunchedEffect
+        try {
+            val camera2Control = Camera2CameraControl.from(control)
+            val optionsBuilder = CaptureRequestOptions.Builder()
 
-                // Force Target FPS Range natively
+            // Exact advertised fps -> request (fps,fps); otherwise omit and let the camera choose.
+            val fpsRange = combo.fps?.let { capabilities.advertisedFpsRangeFor(it, qualityLabel, combo.hdr) }
+            if (fpsRange != null) {
                 optionsBuilder.setCaptureRequestOption(
                     CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-                    android.util.Range(uiState.fps, uiState.fps)
+                    android.util.Range(fpsRange.lower, fpsRange.upper)
                 )
-
-                // Force Optical and Video Stabilization directly on the lens
-                val oisMode = if (uiState.isOisEnabled) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
-                val videoStabMode = if (uiState.isOisEnabled) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
-
-                optionsBuilder.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, oisMode)
-                optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, videoStabMode)
-
-                camera2Control.setCaptureRequestOptions(optionsBuilder.build())
-            } catch (e: Exception) {
-                e.printStackTrace()
             }
+
+            // OIS / video stabilization only when the lens advertises them.
+            val oisOn = uiState.isOisEnabled && capabilities.supportsOis
+            val videoStabOn = uiState.isOisEnabled && capabilities.supportsVideoStabilization
+            val oisMode = if (oisOn) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+            val videoStabMode = if (videoStabOn) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+
+            optionsBuilder.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, oisMode)
+            optionsBuilder.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, videoStabMode)
+
+            camera2Control.setCaptureRequestOptions(optionsBuilder.build()).await()
+            onCameraError(null)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Recover instead of stranding: reject the tuple, clear readiness, re-bind
+            // last good (bounded). Preview is not unbound to a blank screen.
+            val action = preferenceFailure(combo)
+            isCameraReady = action.ready
+            onCombinationRejected(action.rejectedCombination)
+            if (action.shouldRebind) rebindTrigger++
+            val rebindPhrase = if (shouldRebindNow(uiState.currentMode, true)) {
+                "re-binding last good config"
+            } else {
+                "will re-bind last good config when idle"
+            }
+            onCameraError(
+                "Couldn't apply camera preferences (fps=${combo.fps}, OIS=${uiState.isOisEnabled}); " +
+                    "$rebindPhrase: " +
+                    (e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName)
+            )
         }
     }
 
@@ -167,26 +270,40 @@ fun CameraPreviewBase(
                 }
                 previewViewRef = previewView
 
-                val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
-                cameraProviderFuture.addListener({
-                    val cameraProvider = cameraProviderFuture.get()
-                    cameraProviderRef = cameraProvider
-
-                    val preview = Preview.Builder().build().also {
-                        it.setSurfaceProvider(previewView.surfaceProvider)
-                    }
-
+                // Everything provider-related is guarded; nothing escapes. A provider-future
+                // failure resets readiness, stops rolling buffer, unbinds, and reports.
+                try {
+                    val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                     try {
-                        cameraProvider.unbindAll()
-                        val camera = cameraProvider.bindToLifecycle(
-                            lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA,
-                            preview, bufferManager.videoCapture
+                        cameraProviderFuture.addListener({
+                            try {
+                                val cameraProvider = cameraProviderFuture.get()   // get() inside guarded block
+                                cameraProviderRef = cameraProvider
+
+                                // Probe CameraCharacteristics for the SELECTED camera before binding anything.
+                                val probed = try {
+                                    CameraCapabilityProbe.probe(cameraProvider.getCameraInfo(SELECTED_CAMERA_SELECTOR))
+                                } catch (e: Exception) {
+                                    CameraCapabilities.UNKNOWN
+                                }
+                                onCameraCapabilitiesChanged(probed)
+                            } catch (e: Exception) {
+                                // provider future failure can't escape; reset + cleanup + message
+                                resetCameraOnFailure(
+                                    "Camera provider failed: ${e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName}"
+                                )
+                            }
+                        }, ContextCompat.getMainExecutor(ctx))
+                    } catch (e: Exception) {
+                        resetCameraOnFailure(
+                            "Camera provider listener failed: ${e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName}"
                         )
-                        cameraControlRef = camera.cameraControl
-                        cameraInfoRef = camera.cameraInfo
-                        isCameraReady = true
-                    } catch (exc: Exception) { exc.printStackTrace() }
-                }, ContextCompat.getMainExecutor(ctx))
+                    }
+                } catch (e: Exception) {
+                    resetCameraOnFailure(
+                        "Camera unavailable: ${e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName}"
+                    )
+                }
                 previewView
             }
         )
@@ -249,3 +366,57 @@ fun CameraPreviewBase(
         }
     }
 }
+
+/**
+ * Rebuilds hardware config and (re)binds `preview` + `VideoCapture`. Any
+ * `IllegalArgumentException`/`IllegalStateException`/`CameraException`/
+ * `SecurityException`, or a rejected hardware config, is caught and reported
+ * via [onError]; nothing escapes to crash the app.
+ *
+ * `updateHardwareConfig` only reports success after `bindToLifecycle` succeeds,
+ * and never half-swaps `recorder`/`videoCapture`.
+ */
+@OptIn(ExperimentalCamera2Interop::class)
+private fun bindCamera(
+    provider: ProcessCameraProvider,
+    lifecycleOwner: LifecycleOwner,
+    previewView: PreviewView,
+    bufferManager: VideoBufferManager,
+    qualityLabel: String,
+    is10BitHdr: Boolean
+): Camera? {
+    var boundCamera: Camera? = null
+    try {
+        val preview = Preview.Builder().build().also {
+            it.setSurfaceProvider(previewView.surfaceProvider)
+        }
+        val applied = bufferManager.updateHardwareConfig(qualityLabel, is10BitHdr) { candidateCapture ->
+            provider.unbindAll()
+            boundCamera = provider.bindToLifecycle(
+                lifecycleOwner,
+                SELECTED_CAMERA_SELECTOR,
+                preview,
+                candidateCapture
+            )
+        }
+        if (!applied) {
+            safeUnbindAll { provider.unbindAll() }
+            return null
+        }
+        return boundCamera
+    } catch (e: Exception) {
+        safeUnbindAll { provider.unbindAll() }
+        return null
+    }
+}
+
+internal fun safeUnbindAll(unbindAll: () -> Unit) {
+    try {
+        unbindAll()
+    } catch (t: Throwable) {
+        // Best-effort cleanup; never mask the original error.
+    }
+}
+
+private fun describeCombo(qualityLabel: String, is10BitHdr: Boolean): String =
+    if (is10BitHdr) "$qualityLabel + 10-bit HDR" else qualityLabel

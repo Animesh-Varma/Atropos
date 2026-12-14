@@ -21,7 +21,7 @@ fun EditorSliders(
     modifier: Modifier = Modifier
 ) {
     val trimmedLengthMs = (trimRange.endInclusive - trimRange.start).toLong()
-    val estimatedSizeMb = (trimmedLengthMs / 1000f) * 1.2f
+    val estimatedSizeMb = trimmedLengthMs / 1000f * 1.2f
 
     // Safe bounds for sliders
     val windowStartF = viewWindowStartMs.toFloat()
