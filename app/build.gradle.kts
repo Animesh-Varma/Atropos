@@ -77,8 +77,8 @@ android {
         // release they precede and below the next one. v1.0.0 development starts at 10051.
         // Example: 10051 = 10000 (v1.0.0 base) + 50 (dev offset) + 1 (build).
         // Release builds override both from the tag; dev builds use these defaults.
-        versionCode = envVersionCode ?: 10051
-        versionName = envVersionName ?: "1.0.0-dev1"
+        versionCode = envVersionCode ?: 10000
+        versionName = envVersionName ?: "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
